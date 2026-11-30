@@ -390,7 +390,9 @@ mod tests {
                 response.add_answer(Record::from_rdata(
                     query.name().clone(),
                     60,
-                    RData::TXT(TXT::new(vec!["owned-challenge".to_owned()])),
+                    RData::TXT(
+                        TXT::try_new(std::iter::once(b"owned-challenge".as_slice())).unwrap(),
+                    ),
                 ));
             }
             socket
