@@ -70,22 +70,18 @@ tokio = { version = "1", features = ["full"] }
 ```
 
 The default build uses the AWS-LC-RS crypto provider and enables the ZeroSSL
-issuers. RSA key generation requires the optional `rsa` feature. For a smaller, portable build using the
-Ring provider, disable default features and select the required capabilities
-explicitly:
+issuers. RSA key generation requires the optional `rsa` feature. To choose the
+runtime modules yourself, disable default features and enable `aws-lc-rs`:
 
 ```toml
 [dependencies]
 certmagic = { version = "0.2", default-features = false, features = [
-  "ring", "file-storage", "http-01", "dns-01", "ocsp",
+  "aws-lc-rs", "file-storage", "http-01", "dns-01", "ocsp",
 ] }
 ```
 
-The `ring` and `aws-lc-rs` provider features also select the matching
-`x509-parser` signature-verification backend (`verify` and `verify-aws`,
-respectively), so certificate verification uses the same backend as rustls,
-rcgen, and reqwest. Select exactly one provider in a `--no-default-features`
-build; optional runtime modules each have an independent feature flag.
+The `aws-lc-rs` feature also enables `x509-parser/verify-aws`, so certificate
+verification uses the same backend as rustls, rcgen, and reqwest.
 
 The `rsa` feature is opt-in because it pulls in the RustCrypto `rsa` crate.
 Deployments that only issue ECDSA or Ed25519 certificates should leave it off
@@ -94,6 +90,9 @@ risk. RustSec `RUSTSEC-2023-0071` remains explicitly tracked because the
 upstream project has not published a fixed release yet.
 
 ## Upgrading to the unreleased lifecycle integration
+
+Replace the removed `ring` Cargo feature with `aws-lc-rs` in dependency
+declarations and build commands that disable default features.
 
 This integration adapts Certon 0.4 lifecycle behavior to the existing Config and
 CertStore APIs. The source revision is recorded in the changelog.
@@ -155,7 +154,7 @@ and the backend sections below for configuration and validation limits.
   FileStorage/Redis retain their documented coordination limits. Back up both
   references and blobs, and define retention for immutable history and archives.
 - **Crypto and builds:** RSA key generation is opt-in (`rsa`); default features
-  use AWS-LC. Choose `ring` explicitly when disabling defaults. Etcd builds need
+  use AWS-LC. Enable `aws-lc-rs` explicitly when disabling defaults. Etcd builds need
   `protoc`, including `--all-features` and etcd-backed remote-store examples.
 - **HTTP and DNS:** the HTTP/1.1 convenience wrapper accepts Content-Length
   bodies up to 1 MiB with a 30-second read deadline and rejects transfer encoding.
@@ -256,7 +255,6 @@ Three paths, pick per deployment:
 | `vault-cert-store` |         | Vault KV v2 certificate blobs with CAS writes |
 | `secrets-manager-cert-store` |         | AWS Secrets Manager certificate blobs with pinned versions |
 | `rsa`               |        | Opt-in RSA 2048/4096/8192 key generation                |
-| `ring`              |         | Ring crypto provider and `x509-parser/verify`             |
 | `aws-lc-rs`         | ✔      | AWS-LC crypto provider and `x509-parser/verify-aws` (including P-521 CSR signing) |
 | `integration-tests` |         | Pebble end-to-end tests                                  |
 
@@ -340,7 +338,7 @@ Reproducible local performance measurements and their limits are documented in
 
 Etcd support is available in **0.2.0**. Enable
 `etcd-storage`; builds enabling this feature (including `--all-features`) need
-`protoc` on PATH. The optional client uses the crate's selected Ring/AWS-LC TLS
+`protoc` on PATH. The optional client uses the crate's AWS-LC TLS
 provider; default builds do not pull in the etcd/gRPC dependency graph.
 
 ```rust,ignore
@@ -407,7 +405,7 @@ Run the explicit local integration lane (requires Docker and `protoc`):
 
 ```sh
 docker pull quay.io/coreos/etcd:v3.6.5
-cargo test --locked --no-default-features --features ring,etcd-storage,local-cache \
+cargo test --locked --no-default-features --features aws-lc-rs,etcd-storage,local-cache \
   --test etcd_storage --test custom_locker -- --include-ignored
 ```
 
@@ -453,7 +451,7 @@ retention must account for live references, archives and uncertain write outcome
 
 AWS adapters accept caller-configured SDK clients. Set credentials, region,
 retry policy and HTTP transport explicitly; `cert_store::remote::aws_http_client()`
-uses the selected Ring/AWS-LC provider. The adapters do not discover ambient
+uses AWS-LC. The adapters do not discover ambient
 credentials. S3 and Vault bound downloaded bodies; Secrets Manager checks the
 service's 64 KiB binary limit after the SDK has decoded its JSON response, so
 custom endpoints must be trusted to enforce service-compatible response limits.
@@ -475,7 +473,7 @@ docker build -f tests/support/minio.Dockerfile -t certmagic-minio-test:07c3a429 
 docker pull hashicorp/vault:1.21.0
 docker pull localstack/localstack:4.14.0
 cargo test --locked --no-default-features \
-  --features ring,file-storage,s3-cert-store,vault-cert-store,secrets-manager-cert-store \
+  --features aws-lc-rs,file-storage,s3-cert-store,vault-cert-store,secrets-manager-cert-store \
   --test remote_cert_store --test s3_cert_store --test vault_cert_store \
   --test secrets_manager_cert_store -- --include-ignored
 ```
@@ -530,7 +528,7 @@ configured production Redis URL:
 
 ```sh
 cargo test --locked --features redis-storage --test redis_storage -- --include-ignored
-cargo test --locked --no-default-features --features ring,redis-storage --test redis_storage -- --include-ignored
+cargo test --locked --no-default-features --features aws-lc-rs,redis-storage --test redis_storage -- --include-ignored
 ```
 
 Set `CERTMAGIC_REDIS_SERVER` to an alternate local server binary. Network tests

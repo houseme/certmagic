@@ -17,9 +17,8 @@ use crate::error::{AcmeError, Error, Result};
 /// The JOSE content type for ACME request bodies (RFC 8555 §6.2).
 pub const JWS_CONTENT_TYPE: &str = "jose+json";
 
-/// Account-key signature algorithms. ES256 is the default; Ed25519 is also supported. RSA keys may
-/// be imported for RS256 but cannot be generated here (ring has no RSA
-/// keygen).
+/// Account-key signature algorithms. ES256 is the default, and Ed25519 is also
+/// supported. RS256 uses an imported RSA key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
     /// ECDSA P-256 + SHA-256 (default).

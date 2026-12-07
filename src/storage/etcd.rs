@@ -190,7 +190,7 @@ impl EtcdStorage {
                 .with_auto_token_refresh(true);
         }
         if secure {
-            #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+            #[cfg(feature = "aws-lc-rs")]
             {
                 let mut config = etcd_client::TlsOptions::new().with_webpki_roots();
                 let defaults = EtcdTlsOptions::default();
@@ -206,9 +206,9 @@ impl EtcdStorage {
                 }
                 connection = connection.with_tls(config);
             }
-            #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+            #[cfg(not(feature = "aws-lc-rs"))]
             {
-                return Err(other("etcd TLS requires a crypto provider feature"));
+                return Err(other("etcd TLS requires the aws-lc-rs feature"));
             }
         }
         let client = rpc(

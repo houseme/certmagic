@@ -48,16 +48,16 @@ tokio = { version = "1", features = ["full"] }
 ```
 
 默认构建使用 AWS-LC-RS 加密后端，并启用 ZeroSSL 签发方。RSA 密钥生成为显式 opt-in。
-如果需要更轻量、可移植的 Ring 构建，可关闭默认 feature 并显式选择所需能力：
+如需按需选择运行时模块，可关闭默认 feature，并显式启用 `aws-lc-rs`：
 
 ```toml
 [dependencies]
 certmagic = { version = "0.2", default-features = false, features = [
-  "ring", "file-storage", "http-01", "dns-01", "ocsp",
+  "aws-lc-rs", "file-storage", "http-01", "dns-01", "ocsp",
 ] }
 ```
 
-`ring` 和 `aws-lc-rs` provider feature 会同时选择匹配的 `x509-parser` 签名验证后端（分别为 `verify` 和 `verify-aws`），因此证书验证后端与 rustls、rcgen、reqwest 保持一致。使用 `--no-default-features` 时应明确选择一个 provider，并按需打开 runtime feature。
+`aws-lc-rs` 同时启用 `x509-parser/verify-aws`，使证书签名验证与 rustls、rcgen、reqwest 使用相同的后端。
 
 `rsa` feature 现在是显式 opt-in，因为它会引入 RustCrypto `rsa` crate。
 只签发 ECDSA 或 Ed25519 证书的部署应保持关闭，以缩小依赖树并避免 RSA
@@ -65,6 +65,8 @@ certmagic = { version = "0.2", default-features = false, features = [
 因为上游尚未发布修复版本。
 
 ## 升级到尚未发布的生命周期改造版本
+
+关闭默认 feature 的项目应将依赖声明和构建命令中的 `ring` 替换为 `aws-lc-rs`。
 
 本次将 Certon 0.4 的生命周期改进适配到现有 Config 和 CertStore API，来源提交见
 CHANGELOG。升级前停止所有协作写入实例，备份完整存储命名空间及远程证书对象。
@@ -112,7 +114,7 @@ FileStorage 的 `.cm-write.guard` 和 `locks/*.guard`。自定义 fencing 后端
   etcd 在发布引用时校验所有权；FileStorage/Redis 的协调边界见文档。
   同时备份引用和对象，为不可变历史数据与归档制定保留策略。
 - **加密与构建**：RSA 密钥生成为 opt-in（`rsa`），默认使用 AWS-LC；关闭默认
-  feature 时需显式选择 `ring`。etcd、`--all-features` 及采用 etcd 的远程存储
+  feature 时需显式启用 `aws-lc-rs`。etcd、`--all-features` 及采用 etcd 的远程存储
   示例构建需要 `protoc`。
 - **HTTP 与 DNS**：HTTP/1.1 包装器接受不超过 1 MiB 的 Content-Length 请求体，
   读取总超时 30 秒，拒绝 transfer encoding。显式 DNS 解析器接受 IP（默认 53 端口）
@@ -202,7 +204,6 @@ let acceptor = std::sync::Arc::new(manager.config().certmagic_acceptor()?);
 | `zerossl`           | ✔   | ZeroSSL ACME/EAB 与 REST API 签发方        |
 | `local-cache`       |      | 节点本地读穿存储缓存                      |
 | `rsa`               |     | 显式启用的 RSA 2048/4096/8192 密钥生成     |
-| `ring`              |     | Ring 加密后端与 `x509-parser/verify`       |
 | `aws-lc-rs`         | ✔   | AWS-LC 加密后端与 `x509-parser/verify-aws`（含 P-521 CSR 签名） |
 | `redis-storage`     |     | 可选 Redis 存储与所有者校验租约锁         |
 | `etcd-storage`      |     | etcd 租约、快照读取和受保护的证书发布     |
@@ -272,7 +273,7 @@ Redis 异步复制后的故障切换不能自动保证锁互斥，持久化策�
 
 此功能包含在 **0.2.0** 中。启用 `etcd-storage`；
 构建此功能（包括 `--all-features`）需安装 `protoc`。默认构建不引入 etcd/gRPC 依赖；
-TLS 使用所选择的 Ring 或 AWS-LC provider。
+TLS 使用 AWS-LC 加密后端。
 
 通过 `EtcdStorage::connect(&endpoints, EtcdStorageOptions { namespace, ..Default::default() })`
 连接同一集群的多个端点，再传给 `Config::builder().storage(storage)`。
@@ -307,7 +308,7 @@ FileStorage/Redis 使用租约健康检查。
 
 ```sh
 docker pull quay.io/coreos/etcd:v3.6.5
-cargo test --locked --no-default-features --features ring,etcd-storage,local-cache \
+cargo test --locked --no-default-features --features aws-lc-rs,etcd-storage,local-cache \
   --test etcd_storage --test custom_locker -- --include-ignored
 ```
 
@@ -344,7 +345,7 @@ KeyValueCertStore 发布完整证书快照。账号和私钥的持久化、非�
 
 ```sh
 cargo test --locked --features redis-storage --test redis_storage -- --include-ignored
-cargo test --locked --no-default-features --features ring,redis-storage --test redis_storage -- --include-ignored
+cargo test --locked --no-default-features --features aws-lc-rs,redis-storage --test redis_storage -- --include-ignored
 ```
 
 可通过 `CERTMAGIC_REDIS_SERVER` 指定本地服务端二进制。网络测试默认忽略，纯配置测试正常运行。
@@ -391,7 +392,7 @@ FileStorage/Redis 保留已有的较弱协调语义；不承诺跨两套服务�
 | `SecretsManagerCertStore` / `SecretsManagerBlobStore` | 每个对象一个 secret，按版本 ID 读取，含 base64 PEM 与元数据的编码总量不得超过 64 KiB。规划 secret 数量、配额与费用，IAM 禁止修改/删除保留版本。可配置 KMS 加密密钥；仍存储可导出的私钥，并非 HSM 远程签名。 |
 
 AWS 适配器接受调用方配置的 SDK client，不自动发现凭据；显式设置凭据、region、重试与
-HTTP transport，`cert_store::remote::aws_http_client()` 使用所选 Ring/AWS-LC provider。
+HTTP transport，`cert_store::remote::aws_http_client()` 使用 AWS-LC。
 S3/Vault 限制下载响应大小；Secrets Manager 在 SDK 解码 JSON 后检查 64 KiB 二进制上限，
 自定义端点必须可信并遵循服务响应上限。构造函数仅校验本地配置，不验证远端可用性和权限。
 

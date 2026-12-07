@@ -496,7 +496,6 @@ offline_test_args=(
 cargo test --locked --offline --lib -- "${offline_test_args[@]}"
 cargo test --locked --offline --test api_aliases
 cargo test --locked --offline --test cert_store_separation
-cargo check --locked --offline --no-default-features --features ring
 cargo check --locked --offline --no-default-features --features aws-lc-rs
 
 echo "Offline validation passed; no external CA/provider evidence was claimed."

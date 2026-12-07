@@ -46,8 +46,8 @@
 
 #![warn(missing_docs)]
 
-#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
-compile_error!("enable either the `ring` or `aws-lc-rs` feature");
+#[cfg(not(feature = "aws-lc-rs"))]
+compile_error!("enable the `aws-lc-rs` feature when disabling default features");
 
 use std::sync::atomic::AtomicU16;
 

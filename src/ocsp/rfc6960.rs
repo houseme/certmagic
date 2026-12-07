@@ -501,7 +501,7 @@ mod tests {
     }
 
     fn issuer_fixture() -> (Vec<u8>, Vec<u8>) {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let params = CertificateParams::new(vec!["Test CA".into()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
         let der = cert.der().to_vec();

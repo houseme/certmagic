@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
-use rcgen::{CertificateParams, CustomExtension, KeyPair, SanType};
+use rcgen::{CertificateParams, CustomExtension, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -94,7 +94,8 @@ impl TlsAlpnSolver {
     ) -> Result<ChallengeCert> {
         let digest = crate::acme::protocol::tls_alpn_01_digest(key_authorization)?;
 
-        let key_pair = KeyPair::generate()
+        // Keep TLS-ALPN-01 compatible with clients that only offer P-256.
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| Error::Issuer(IssuerError::Challenge(format!("keygen: {e}"))))?;
 
         let mut params = CertificateParams::default();

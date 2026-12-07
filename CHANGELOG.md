@@ -6,6 +6,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+- Remove the `ring` Cargo feature. Enable `aws-lc-rs` explicitly when disabling
+  default features. TLS-ALPN-01 continues to use P-256 challenge certificates
+  with rcgen 0.14.12 and later.
+
 ### Certon 0.4 incremental integration
 
 Source baseline is [certon 88f1ab3](https://github.com/salvo-rs/certon/tree/88f1ab3e3d4ef9752abe0a2014e25ab7c0044ecd).

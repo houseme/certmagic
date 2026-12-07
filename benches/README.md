@@ -5,7 +5,7 @@ Run an optimized benchmark without adding dependencies:
 ```sh
 CERTMAGIC_BENCH_ITERS=50000 CERTMAGIC_BENCH_SAMPLES=5 \
   cargo bench --bench cache_paths --no-default-features \
-  --features ring,file-storage,local-cache --locked
+  --features aws-lc-rs,file-storage,local-cache --locked
 ```
 
 The driver reports CSV. Setup, key generation and cache population are outside
@@ -53,7 +53,7 @@ network partitions or tail latency. No real backend service or CA was contacted.
 ```sh
 CERTMAGIC_BENCH_STORAGE_ONLY=1 CERTMAGIC_BENCH_FILE_ITERS=10000 \
 CERTMAGIC_BENCH_SAMPLES=5 cargo bench --bench cache_paths \
-  --no-default-features --features ring,file-storage,local-cache --locked
+  --no-default-features --features aws-lc-rs,file-storage,local-cache --locked
 ```
 
 This is a warm-filesystem test of 4 KiB certificate data, 2 KiB key data and
@@ -260,7 +260,7 @@ checks passed. Runtime resource cleanup is checked after the integration lanes.
 ```sh
 CERTMAGIC_BENCH_GUARDED_ONLY=1 CERTMAGIC_BENCH_GUARDED_ITERS=10 \
 CERTMAGIC_BENCH_SAMPLES=5 cargo bench --locked --bench cache_paths \
-  --no-default-features --features ring,file-storage,local-cache
+  --no-default-features --features aws-lc-rs,file-storage,local-cache
 ```
 
 Baseline is **221c8fe plus the identical extended driver**; candidate is this
@@ -317,7 +317,7 @@ checking Tokio's actual behavior; no lock implementation change was needed.
 
 ```sh
 CERTMAGIC_REMOTE_BENCH_ITERS=10000 CERTMAGIC_BENCH_SAMPLES=5 \
-  cargo bench --locked --no-default-features --features ring,remote-cert-store \
+  cargo bench --locked --no-default-features --features aws-lc-rs,remote-cert-store \
   --bench remote_cert_store
 ```
 

@@ -630,10 +630,6 @@ fn default_provider() -> rustls::crypto::CryptoProvider {
     {
         rustls::crypto::aws_lc_rs::default_provider()
     }
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    {
-        rustls::crypto::ring::default_provider()
-    }
 }
 
 pub(crate) fn signing_key_from_der(
@@ -642,10 +638,6 @@ pub(crate) fn signing_key_from_der(
     #[cfg(feature = "aws-lc-rs")]
     {
         rustls::crypto::aws_lc_rs::sign::any_supported_type(key_der).ok()
-    }
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    {
-        rustls::crypto::ring::sign::any_supported_type(key_der).ok()
     }
 }
 

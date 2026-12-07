@@ -145,31 +145,25 @@ jobs:
       fail-fast: false
       matrix:
         features:
-          - 'ring'                  # Portable provider + x509-parser/verify
-          - 'aws-lc-rs'             # AWS-LC provider + x509-parser/verify-aws
-          - 'ring,file-storage'
-          - 'ring,http-01'
-          - 'ring,dns-01'
-          - 'ring,ocsp'
-          - 'ring,zerossl'
-          - 'ring,local-cache'
-          - 'ring,remote-cert-store'
-          - 'ring,vault-cert-store'
-          - 'ring,s3-cert-store'
-          - 'ring,secrets-manager-cert-store'
+          - 'aws-lc-rs'
+          - 'aws-lc-rs,file-storage'
+          - 'aws-lc-rs,http-01'
+          - 'aws-lc-rs,dns-01'
+          - 'aws-lc-rs,ocsp'
+          - 'aws-lc-rs,zerossl'
+          - 'aws-lc-rs,local-cache'
+          - 'aws-lc-rs,remote-cert-store'
+          - 'aws-lc-rs,vault-cert-store'
+          - 'aws-lc-rs,s3-cert-store'
+          - 'aws-lc-rs,secrets-manager-cert-store'
           - 'aws-lc-rs,s3-cert-store,vault-cert-store,secrets-manager-cert-store'
-          - 'ring,redis-storage'
           - 'aws-lc-rs,redis-storage'
           - 'rsa'                   # RSA implies the AWS-LC-RS provider
-          - 'aws-lc-rs,rsa,zerossl'  # Default crypto/issuer capabilities
-          - 'ring,file-storage,local-cache'
-          - 'ring,etcd-storage,local-cache'
+          - 'aws-lc-rs,rsa,zerossl'
+          - 'aws-lc-rs,file-storage,local-cache'
           - 'aws-lc-rs,etcd-storage,local-cache'
-          - 'ring,http-01,zerossl'
-          # Exercise every optional runtime module without the default
-          # FileStorage backend. These lanes ensure portable/custom-storage
-          # builds remain usable for both crypto providers.
-          - 'ring,http-01,dns-01,ocsp,zerossl,local-cache'
+          - 'aws-lc-rs,http-01,zerossl'
+          # Exercise the optional runtime modules without FileStorage.
           - 'aws-lc-rs,http-01,dns-01,ocsp,zerossl,local-cache'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -228,8 +222,8 @@ jobs:
           sudo apt-get install -y redis-server
       - name: Default provider and Redis
         run: cargo test --locked --features redis-storage --test redis_storage -- --include-ignored
-      - name: Ring and Redis without file storage
-        run: cargo test --locked --no-default-features --features ring,redis-storage --test redis_storage -- --include-ignored
+      - name: Redis without file storage
+        run: cargo test --locked --no-default-features --features aws-lc-rs,redis-storage --test redis_storage -- --include-ignored
 
   etcd-storage:
     name: Etcd three-node and mutual-TLS integration
@@ -251,8 +245,8 @@ jobs:
           docker pull quay.io/coreos/etcd:v3.6.5
       - name: Default provider with etcd
         run: cargo test --locked --features etcd-storage,local-cache,remote-cert-store --test etcd_storage -- --include-ignored
-      - name: Ring without file storage
-        run: cargo test --locked --no-default-features --features ring,etcd-storage,local-cache,remote-cert-store --test etcd_storage --test custom_locker -- --include-ignored
+      - name: Etcd without file storage
+        run: cargo test --locked --no-default-features --features aws-lc-rs,etcd-storage,local-cache,remote-cert-store --test etcd_storage --test custom_locker -- --include-ignored
       - name: Compile explicit example
         run: cargo check --locked --features etcd-storage --example etcd_storage
 
@@ -278,13 +272,13 @@ jobs:
       - name: Protocol and owned-service tests
         run: |
           cargo test --locked --no-default-features \
-            --features ring,file-storage,s3-cert-store,vault-cert-store,secrets-manager-cert-store \
+            --features aws-lc-rs,file-storage,s3-cert-store,vault-cert-store,secrets-manager-cert-store \
             --test remote_cert_store --test s3_cert_store --test vault_cert_store \
             --test secrets_manager_cert_store -- --include-ignored
       - name: Compile explicit configuration examples
         run: |
           cargo check --locked --no-default-features \
-            --features ring,etcd-storage,s3-cert-store,vault-cert-store,secrets-manager-cert-store \
+            --features aws-lc-rs,etcd-storage,s3-cert-store,vault-cert-store,secrets-manager-cert-store \
             --example s3_cert_store --example vault_cert_store --example secrets_manager_cert_store
 
   offline-validation:
