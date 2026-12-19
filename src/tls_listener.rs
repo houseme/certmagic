@@ -147,13 +147,15 @@ mod tests {
 
     #[tokio::test]
     async fn certon_stalled_peer_does_not_block_a_valid_handshake() {
-        crate::install_default_provider();
+        let provider = crate::tls_integration::process_default_provider();
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let server = rustls::ServerConfig::builder()
+        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
@@ -175,7 +177,9 @@ mod tests {
         let accept = tokio::spawn(async move { bounded.accept().await });
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let client = rustls::ClientConfig::builder()
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));

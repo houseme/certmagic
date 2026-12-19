@@ -196,6 +196,18 @@ impl TlsAlpnSolver {
                 return Ok(());
             }
         }
+        let builder = rustls::ServerConfig::builder_with_provider(
+            crate::tls_integration::process_default_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::Issuer(IssuerError::Challenge(format!("TLS-ALPN config: {error}")))
+        })?;
+        let mut config = builder
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ChallengeResolver));
+        config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
             .await
             .map_err(|error| {
@@ -219,7 +231,7 @@ impl TlsAlpnSolver {
         }
         listeners.insert(port, Arc::clone(&state));
         drop(listeners);
-        tokio::spawn(serve_challenge_listener(listener, state));
+        tokio::spawn(serve_challenge_listener(listener, state, acceptor));
         Ok(())
     }
 
@@ -307,13 +319,8 @@ impl rustls::server::ResolvesServerCert for ChallengeResolver {
 async fn serve_challenge_listener(
     listener: tokio::net::TcpListener,
     state: Arc<ChallengeListener>,
+    acceptor: tokio_rustls::TlsAcceptor,
 ) {
-    crate::tls_integration::install_default_provider();
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(ChallengeResolver));
-    config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let mut workers = tokio::task::JoinSet::new();
     loop {
         tokio::select! {

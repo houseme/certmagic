@@ -80,7 +80,7 @@ cleanup
 # names differ between challtestsrv versions (-dns01 vs -dnsserver), so
 # probe -help.
 CHALL_FLAGS=()
-if pebble-challtestsrv -help 2>&1 | grep -q -- '-dns01'; then
+if [[ $(pebble-challtestsrv -help 2>&1) == *-dns01* ]]; then
   CHALL_FLAGS=(-dns01 127.0.0.1:8053 -http01 "" -management 127.0.0.1:8055 -tlsalpn01 "" -https01 "" -defaultIPv6 "")
 else
   CHALL_FLAGS=(-dnsserver 127.0.0.1:8053 -http01 "" -management 127.0.0.1:8055 -tlsalpn01 "" -https01 "" -doh "" -defaultIPv6 "")

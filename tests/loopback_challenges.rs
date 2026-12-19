@@ -132,8 +132,6 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
 
 #[tokio::test]
 async fn tls_alpn01_loopback_listener_negotiates_acme_protocol() {
-    certmagic::tls_integration::install_default_provider();
-
     let port = free_loopback_port();
     let solver = TlsAlpnSolver::new(port);
     let identifier = "loopback-tls-alpn.example";
@@ -143,7 +141,10 @@ async fn tls_alpn01_loopback_listener_negotiates_acme_protocol() {
         .await
         .expect("start TLS-ALPN-01 listener");
 
-    let mut client_config = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     client_config

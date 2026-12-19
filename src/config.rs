@@ -2599,8 +2599,14 @@ impl Config {
         roots: impl Into<Arc<rustls::RootCertStore>>,
     ) -> Result<rustls::ClientConfig> {
         let (chain, key) = self.client_identity(domain).await?;
-        crate::install_default_provider();
-        rustls::ClientConfig::builder()
+        let builder = rustls::ClientConfig::builder_with_provider(
+            crate::tls_integration::process_default_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::Config(ConfigError::Invalid(format!("client TLS config: {error}")))
+        })?;
+        builder
             .with_root_certificates(roots)
             .with_client_auth_cert(chain, key)
             .map_err(|error| {
@@ -3336,7 +3342,7 @@ mod orchestration_tests {
 
     #[tokio::test]
     async fn certon_explicit_roots_complete_a_real_mutual_tls_handshake() {
-        crate::install_default_provider();
+        let provider = crate::tls_integration::process_default_provider();
         let (config, _dir, _) = test_config().await;
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(vec!["client-ca.test".into()]).unwrap();
@@ -3360,10 +3366,15 @@ mod orchestration_tests {
             .unwrap();
         let mut client_roots = rustls::RootCertStore::empty();
         client_roots.add(ca.der().clone()).unwrap();
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-            .build()
-            .unwrap();
-        let server_config = rustls::ServerConfig::builder()
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![server.der().clone()],

@@ -625,6 +625,15 @@ pub fn install_default_provider() {
     let _ = default_provider().install_default();
 }
 
+pub(crate) fn process_default_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::CryptoProvider;
+
+    if CryptoProvider::get_default().is_none() {
+        install_default_provider();
+    }
+    Arc::clone(CryptoProvider::get_default().expect("rustls provider installed"))
+}
+
 fn default_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "aws-lc-rs")]
     {

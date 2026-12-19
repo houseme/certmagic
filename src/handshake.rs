@@ -1306,8 +1306,6 @@ mod acceptor_tests {
 
     #[tokio::test]
     async fn acceptor_issues_on_demand_over_real_tls() {
-        crate::tls_integration::install_default_provider();
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.keep();
         let storage: Arc<dyn crate::storage::Storage> = crate::storage::FileStorage::new(&path);
@@ -1351,7 +1349,10 @@ mod acceptor_tests {
         });
 
         // Client with an all-accepting verifier.
-        let mut client_cfg = rustls::ClientConfig::builder()
+        let provider = crate::tls_integration::process_default_provider();
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         client_cfg
