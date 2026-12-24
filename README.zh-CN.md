@@ -12,7 +12,7 @@
 [![Crates.io Total Downloads](https://img.shields.io/crates/d/certmagic)](https://crates.io/crates/certmagic)
 [![Crates.io License](https://img.shields.io/crates/l/certmagic)](https://crates.io/crates/certmagic)
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [路线图](ROADMAP.md)
 
 </div>
 
@@ -59,10 +59,8 @@ certmagic = { version = "0.2", default-features = false, features = [
 
 `aws-lc-rs` 同时启用 `x509-parser/verify-aws`，使证书签名验证与 rustls、rcgen、reqwest 使用相同的后端。
 
-`rsa` feature 现在是显式 opt-in，因为它会引入 RustCrypto `rsa` crate。
-只签发 ECDSA 或 Ed25519 证书的部署应保持关闭，以缩小依赖树并避免 RSA
-路径的 timing side-channel 风险。RustSec `RUSTSEC-2023-0071` 仍被显式跟踪，
-因为上游尚未发布修复版本。
+生成 RSA 密钥时才需要启用 `rsa`。只签发 ECDSA 或 Ed25519 证书的部署可以保持关闭，
+以缩小依赖树。锁文件审计覆盖可选依赖。
 
 ## 升级到尚未发布的生命周期改造版本
 
@@ -424,8 +422,11 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 shellcheck tests/*.sh
 
-# RustSec 审计：RUSTSEC-2023-0071 是显式 opt-in RSA 例外
-cargo audit --file Cargo.lock --deny warnings --ignore RUSTSEC-2023-0071
+cargo audit --file Cargo.lock --deny warnings
+
+# 新环境在离线校验前先获取锁定依赖
+cargo fetch --locked
+./tests/external-validation-smoke.sh
 
 # 对 Pebble（Let's Encrypt 参考服务器）的真实 ACME 端到端测试：
 ./tests/run-pebble.sh               # 默认 DNS-01

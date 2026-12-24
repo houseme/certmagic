@@ -12,7 +12,7 @@
 [![Crates.io Total Downloads](https://img.shields.io/crates/d/certmagic)](https://crates.io/crates/certmagic)
 [![Crates.io License](https://img.shields.io/crates/l/certmagic)](https://crates.io/crates/certmagic)
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Roadmap](ROADMAP.md)
 
 </div>
 
@@ -83,11 +83,9 @@ certmagic = { version = "0.2", default-features = false, features = [
 The `aws-lc-rs` feature also enables `x509-parser/verify-aws`, so certificate
 verification uses the same backend as rustls, rcgen, and reqwest.
 
-The `rsa` feature is opt-in because it pulls in the RustCrypto `rsa` crate.
-Deployments that only issue ECDSA or Ed25519 certificates should leave it off
-to keep the dependency tree smaller and avoid RSA-specific timing-sidechannel
-risk. RustSec `RUSTSEC-2023-0071` remains explicitly tracked because the
-upstream project has not published a fixed release yet.
+Enable `rsa` only for RSA key generation. Deployments that issue ECDSA or
+Ed25519 certificates can leave it off to keep the dependency tree smaller.
+The locked dependency audit includes optional dependencies.
 
 ## Upgrading to the unreleased lifecycle integration
 
@@ -576,6 +574,11 @@ callers still rely on rollback of reported errors and backend crash guarantees.
 ```sh
 cargo test                          # unit tests (offline)
 cargo test --lib --all-features     # all features enabled together
+cargo audit --file Cargo.lock --deny warnings
+
+# Prime dependencies once before using offline validation on a clean machine.
+cargo fetch --locked
+./tests/external-validation-smoke.sh
 
 # Real ACME end-to-end against Pebble (Let's Encrypt's reference server):
 ./tests/run-pebble.sh               # DNS-01 by default

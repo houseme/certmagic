@@ -6,6 +6,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+- Schedule ARI refreshes independently of the selected renewal time. Respect
+  backoff and policy changes, restore shared windows on cold renewal and
+  reject late updates from an earlier issuer.
+- Keep overlapping managed certificates separate when renewing by storage
+  resource name. Return revocation lookup errors before requesting a new
+  certificate.
+- Skip OCSP subdirectories during cleanup and report read or deletion failures
+  before recording a successful sweep.
+- Reduce repeated cache scans and credential copies during maintenance.
+- Refresh Tokio, thiserror and AWS SDK dependencies. Run dependency audits
+  without the previous RSA exception. The offline evidence validator now uses
+  Rust and the locked Cargo dependencies.
+
 - Remove the `ring` Cargo feature. Enable `aws-lc-rs` explicitly when disabling
   default features. TLS-ALPN-01 continues to use P-256 challenge certificates
   with rcgen 0.14.12 and later.
