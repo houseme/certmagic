@@ -6,6 +6,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+- Resume interrupted credential migrations and private-key archival after
+  verifying the destination. Preserve recreated sources and existing archives.
+- Compare observed data before cleaning legacy credentials, OCSP, ARI and
+  revocation records. Custom backends must implement `delete_if_unchanged`
+  to remove these records safely.
+- Recognize the RFC 6960 BasicOCSPResponse identifier during verification
+  and cleanup. Reject malformed UTC dates before slicing the input.
+- Prioritize waiting leaves under load and expose bounded maintenance events
+  through `Cache::subscribe_maintenance_events`.
+- Add reproducible sweep benchmarks, pinned Valkey and Dragonfly fixtures,
+  and validated manual evidence reports. Use ZeroSSL REST's named revocation
+  reasons and require confirmation of successful revocation.
+
 - Schedule ARI refreshes independently of the selected renewal time. Respect
   backoff and policy changes, restore shared windows on cold renewal and
   reject late updates from an earlier issuer.

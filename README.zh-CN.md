@@ -96,6 +96,11 @@ FileStorage 的 `.cm-write.guard` 和 `locks/*.guard`。自定义 fencing 后端
 受保护删除，自定义 CertStore 应实现 `load_for_recovery`，保留私钥归档后的证书公开信息。
 已返回的 TLS key 和客户端配置属于当时的快照，撤销或过期后应重新构造。
 
+清理旧版证书、OCSP 响应、吊销记录和 ARI 记录的自定义存储后端需要实现
+`Storage::delete_if_unchanged`。在排除并发写入的条件下核对所有候选值，只删除对应的精确键。
+支持写入侧保护的后端还需在提交时核验锁的所有权。默认实现遇到待删除数据会返回错误，
+保留上次清理时间。迁移重试会校验已完成的收据，并保留迁移后重建的源数据。
+
 ## 从 0.1 升级到 0.2
 
 0.2.0 增加可选 Redis/etcd 协调后端，以及 S3、Vault KV v2 和 AWS Secrets Manager
@@ -180,6 +185,11 @@ let acceptor = std::sync::Arc::new(manager.config().certmagic_acceptor()?);
 `Cache::new` 会自动启动续期/OCSP 维护。需要显式生命周期时，可使用
 `Cache::new_without_maintenance`，再调用 `start_maintenance`；`stop_and_wait`
 会取消并加入任务而不消费 cache。停止后的 cache 不能重新启动。
+
+在启动维护前调用 `cache.subscribe_maintenance_events()` 可订阅[维护结果](src/events.rs)。
+`code()` 返回固定的延迟、失败或恢复原因，不包含域名、服务 URL 和原始错误。
+首次订阅时创建容量为 128 的缓冲区。慢订阅者收到 `RecvError::Lagged` 后可继续读取。
+队列已满时，等待时间较长的叶证书优先获得下一轮执行机会。
 
 ## 与 rustls 集成
 
@@ -347,12 +357,13 @@ cargo test --locked --no-default-features --features aws-lc-rs,redis-storage --t
 ```
 
 可通过 `CERTMAGIC_REDIS_SERVER` 指定本地服务端二进制。网络测试默认忽略，纯配置测试正常运行。
-本机验证使用 Redis 8.10.2，覆盖 AOF 重启恢复、认证、续租、连接失效、取消和旧持有者保护；
-未据此宣称验证了 TLS 握手、Cluster/Sentinel、Valkey 或 Dragonfly。
+[兼容性报告](REDIS_COMPATIBILITY.md) 记录各版本的持久化配置、认证、租约、前缀隔离和
+重启恢复测试。本轮未覆盖 TLS 握手和 Cluster/Sentinel。
 
 | 其他后端 | 适配方向 | 当前状态与关键边界 |
 | --- | --- | --- |
-| Valkey | 复用 Redis 协议适配器 | 候选，需先运行同一兼容测试套件 |
+| Valkey | 复用 Redis 协议适配器 | 8.1.5 启用 AOF 并同步刷盘时通过单机测试 |
+| Dragonfly | 复用 Redis 协议适配器 | 1.36.0 在无快照强制重启后丢失写入，不建议用此配置保存权威数据 |
 | etcd | `Storage` + `Locker` + 受保护事务和快照读取 | 已实现 `etcd-storage`；所有权上下文绑定原始后端 |
 | Consul KV | `Storage` + session 锁 | 需处理 session 失效、续期和 lock-delay |
 | DynamoDB | 条件写、租约记录 | TTL 异步删除，不能直接当成锁过期判定 |
@@ -362,7 +373,7 @@ cargo test --locked --no-default-features --features aws-lc-rs,redis-storage --t
 参考 [Valkey 兼容说明](https://valkey.io/topics/migration/)、
 [Consul session](https://developer.hashicorp.com/consul/docs/automate/session)、
 [DynamoDB TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ttl-expired-items.html)。
-Valkey、Consul、DynamoDB 与嵌入式 KV 仍是候选方案。
+Consul、DynamoDB 与嵌入式 KV 仍是候选方案。
 
 ## S3 与密钥服务证书存储
 
@@ -414,6 +425,8 @@ KeyValueCertStore 在兼容镜像之后发布完整快照。任意多键 `store_
 返回错误时的回滚及后端的崩溃恢复保证。
 
 ## 测试
+
+公网验证的审批、每个项目的验收范围和脱敏记录格式见[外部验证指南](EXTERNAL_VALIDATION.md)。
 
 ```sh
 cargo test                          # 单元测试（离线）

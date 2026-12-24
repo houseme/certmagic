@@ -16,6 +16,107 @@ memory backend to isolate the decorator overhead. Remote-resource cases inject
 2 ms into every load/exists operation; Tokio timer granularity and scheduling
 make measured wall time higher than the injected delay.
 
+## Maintenance sweep and concurrent TLS cache lookup
+
+The [sweep driver](../src/maintain/maintenance_bench.rs) runs inside the
+library test binary to exercise the private scheduler. The custom
+`certmagic_maintenance_bench` cfg enables an instrumented allocator only in
+that binary. Use stable Rust, Bash and `jq`. Reserve an idle machine for the
+entire sequence. Stop competing builds before measuring.
+
+Each phase populates 1,000 and 10,000 managed certificates with distinct
+Ed25519 leaves and one shared signing key. The idle case has an empty retry
+table. For the saturated case a periodic sweep hits the queue limit and the
+admitted jobs fail preflight locally because no owner is configured. Tokio
+time stays frozen. A second periodic sweep must admit zero jobs. No CA,
+network or persistent storage is involved.
+
+One measured sweep computes the next deadline and runs nonperiodic renewal
+admission. Five samples per case each run complete sweeps for at least 250 ms
+of wall time. A concurrent reader cycles through the names and times the
+cache-only rustls resolver's matching and signature selection predicate.
+Each sample reports the nearest-rank p99 of at least 1,000 individual
+lookups. It fails if p99 reaches the histogram limit of 100 µs. This covers
+in-memory selection only, excluding handshakes and signing. Allocation counts
+and requested bytes come from a separate warmup sweep on the scheduler
+thread. Both threads opt out of accounting during timing.
+
+Run the following from the candidate tree. The baseline for this roadmap is
+`fec4ce6`. To investigate the earlier scheduling change separately, set
+`BASE=95ab006` before running a fresh sequence. Both revisions need the same
+test module, feature selection, Cargo manifest and lockfile as the candidate.
+
+```bash
+set -euo pipefail
+export RUSTUP_TOOLCHAIN=stable
+export RUSTFLAGS="--cfg certmagic_maintenance_bench"
+run=$(mktemp -d)
+echo "Sweep artifacts in $run"
+mkdir "$run/base"
+git archive "${BASE:-fec4ce6}" | tar -x -C "$run/base"
+cp Cargo.toml Cargo.lock "$run/base/"
+mkdir -p "$run/base/src/maintain"
+cp src/maintain/maintenance_bench.rs "$run/base/src/maintain/"
+printf '\n#[cfg(all(test, certmagic_maintenance_bench))]\nmod maintenance_bench;\n' \
+  >> "$run/base/src/maintain.rs"
+
+for variant in A B; do
+  manifest=Cargo.toml
+  if [ "$variant" = A ]; then manifest="$run/base/Cargo.toml"; fi
+  CARGO_TARGET_DIR="$run/target-$variant" cargo test --manifest-path "$manifest" --locked --release --lib \
+    --no-default-features --features aws-lc-rs --no-run --message-format=json \
+    > "$run/$variant.jsonl"
+  exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "certmagic"
+    and .profile.test and .executable != null) | .executable' "$run/$variant.jsonl")
+  cp "$exe" "$run/$variant"
+done
+
+for phase in A1 B1 B2 A2; do
+  "$run/${phase:0:1}" maintain::maintenance_bench::sweep \
+    --exact --ignored --nocapture --test-threads=1 > "$run/$phase.log"
+  grep '^sweep,' "$run/$phase.log" > "$run/$phase.csv"
+done
+CERTMAGIC_ABBA_DIR="$run" "$run/B" maintain::maintenance_bench::verify_abba \
+  --exact --ignored --nocapture | tee "$run/summary.log"
+```
+
+Keep the four raw CSV files, both revision IDs, local diff, toolchain details
+and lockfile digest with the run. The verifier requires all 20 ordered rows
+per phase. It compares the A2 and A1 medians of sweep time, allocations,
+requested bytes and lookup p99 in every case. If any absolute drift exceeds
+10%, retain the failed run and repeat all four phases on an idle machine.
+Only passing runs report the mean of the two phase medians per variant and
+the percentage change relative to A. Negative changes indicate lower cost.
+
+### Maintenance measurements from the roadmap review
+
+All six 250 ms sequences exceeded the 10% absolute baseline drift limit
+in at least one metric. **No performance comparison passed the gate.**
+Retain the [480 raw observations](results/maintenance-sweeps.csv) for
+reproduction. The largest absolute drift in each sequence was 11.25%,
+52.34%, 28.42%, 13.98%, 14.04% and 11.13%, respectively. Shorter 50 ms
+pilot measurements also showed unstable timing and were discarded.
+
+Both binaries used Rust 1.100.1 on macOS arm64, the release profile and
+the same Cargo.lock (SHA-256
+`0c037449992050ad556d660179d5c5a133cb89b4f0dcafbe52f27b3bfd349122`).
+A used `fec4ce6` with the benchmark harness. B used the scheduler changes
+in `096223b`. Run on an isolated host before drawing a latency or
+allocation conclusion.
+
+To replay the drift check, use the compiled B binary above and select a
+sequence number from 1 through 6.
+
+```bash
+sequence=1
+for phase in A1 B1 B2 A2; do
+  grep "^$sequence,$phase," benches/results/maintenance-sweeps.csv \
+    | cut -d, -f3- > "$run/$phase.csv"
+done
+CERTMAGIC_ABBA_DIR="$run" "$run/B" maintain::maintenance_bench::verify_abba \
+  --exact --ignored --nocapture
+```
+
 ## 2026-09-30 measurements
 
 Baseline: `d9868ad` plus this unchanged benchmark driver. Candidate: the cache,

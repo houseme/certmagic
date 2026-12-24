@@ -133,6 +133,14 @@ custom CertStores should implement `load_for_recovery` to retain the public
 certificate context after private-key archival. Returned TLS keys and client
 configurations are snapshots and should be rebuilt after revocation or expiry.
 
+Custom storage backends that clean expired legacy certificates, OCSP staples,
+revocations or ARI records must implement `Storage::delete_if_unchanged`.
+Compare all observed values and remove only the exact keys while excluding
+concurrent writers. Fenced backends must also check ownership at commit.
+The default returns an error on a deletion candidate and leaves the cleanup
+timestamp unchanged. A restarted migration checks completed receipts and
+preserves any subsequently recreated source.
+
 ## Upgrading from 0.1 to 0.2
 
 Version 0.2.0 adds optional Redis/etcd coordination and S3, Vault KV v2 and
@@ -212,6 +220,13 @@ let acceptor = std::sync::Arc::new(manager.config().certmagic_acceptor()?);
 need an explicit lifecycle can use `Cache::new_without_maintenance`, then call
 `start_maintenance`; `stop_and_wait` cancels and joins the task without
 consuming the cache. A stopped cache cannot be restarted.
+
+Call `cache.subscribe_maintenance_events()` before starting work to receive
+[maintenance outcomes](src/events.rs). Each event's `code()` identifies a
+deferral, failure or recovery without a hostname, provider URL or raw error.
+The 128-entry buffer is created on first subscription. A slow consumer can
+receive `RecvError::Lagged` and continue reading. Under queue pressure, earlier
+deferred leaves take priority over new checks.
 
 For a one-shot setup, `certmagic::manage(&domains).await` returns a ready
 `rustls::ServerConfig`. For reusable policy and backend wiring, use
@@ -530,16 +545,16 @@ cargo test --locked --no-default-features --features aws-lc-rs,redis-storage --t
 ```
 
 Set `CERTMAGIC_REDIS_SERVER` to an alternate local server binary. Network tests
-are ignored by default; the pure configuration test runs normally. Local evidence
-uses Redis 8.10.2, including AOF restart, authentication, lease loss, cancellation
-and old-holder protection. TLS handshake, Cluster/Sentinel, Valkey and Dragonfly
-are not claimed as validated by those tests.
+are ignored by default. The [compatibility report](REDIS_COMPATIBILITY.md)
+records exact versions, persistence settings, lease, authentication, restart
+and namespace tests. TLS and Cluster/Sentinel remain outside that test scope.
 
 ### Other backend candidates
 
 | Backend | Suitable integration | Required work / current status |
 | --- | --- | --- |
-| Valkey | Reuse the Redis protocol adapter | Candidate; run the same compatibility tests before claiming support |
+| Valkey | Reuse the Redis protocol adapter | 8.1.5 passed the single-server suite with AOF and synchronous fsync |
+| Dragonfly | Reuse the Redis protocol adapter | 1.36.0 lost a write after SIGKILL without a checkpoint. Avoid this setup for authoritative data |
 | etcd | `Storage` + `Locker`, guarded transactions and snapshot reads | Implemented behind `etcd-storage`; protected writes require the originating backend context |
 | Consul KV | `Storage` + session-based `Locker` | Separate adapter; account for session invalidation and lock-delay |
 | DynamoDB | Conditional writes for storage and lease records | Separate adapter; TTL deletion is asynchronous, so expiry must be checked in conditions |
@@ -551,7 +566,7 @@ See [Valkey compatibility](https://valkey.io/topics/migration/),
 [Consul sessions](https://developer.hashicorp.com/consul/docs/automate/session),
 and [DynamoDB expiry semantics](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ttl-expired-items.html).
 FileStorage, RedisStorage, EtcdStorage and the three remote CertStore adapters
-are implemented here. Valkey, Consul, DynamoDB and embedded KV remain candidates.
+are implemented here. Consul, DynamoDB and embedded KV remain candidates.
 
 ## File storage coordination
 
@@ -570,6 +585,9 @@ complete snapshot after compatibility mirrors. Arbitrary multi-key `store_tx`
 callers still rely on rollback of reported errors and backend crash guarantees.
 
 ## Testing
+
+See [external validation](EXTERNAL_VALIDATION.md) for the approval process,
+the scope of each check and the redacted evidence format.
 
 ```sh
 cargo test                          # unit tests (offline)
