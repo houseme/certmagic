@@ -105,6 +105,12 @@ impl fmt::Debug for Certificate {
 }
 
 impl Certificate {
+    /// Respect both the issuer's refresh time and local admission backoff.
+    pub(crate) fn ari_refresh_after(&self) -> Option<OffsetDateTime> {
+        self.ari_retry_at
+            .max(self.ari.as_ref().map(|ari| ari.refresh_after))
+    }
+
     /// Whether the leaf is currently valid and has no verified revocation.
     pub fn valid_at(&self, now: OffsetDateTime) -> bool {
         !self.quarantined

@@ -71,11 +71,15 @@ impl Record {
         Ok(())
     }
     fn runtime(&self) -> Option<RenewalInfo> {
-        self.window.as_ref().map(|window| {
-            let mut info = RenewalInfo::from_suggested_window(window.start, window.end);
-            info.selected_time = window.selected;
-            info.refresh_after = self.refresh_after;
-            info
+        self.window.as_ref().map(|window| RenewalInfo {
+            suggested_window_start: window.start,
+            suggested_window_end: window.end,
+            selected_time: window.selected,
+            window_seen: (
+                window.start.unix_timestamp_nanos(),
+                window.end.unix_timestamp_nanos(),
+            ),
+            refresh_after: self.refresh_after,
         })
     }
 }
@@ -128,13 +132,13 @@ pub(crate) async fn restore(storage: &Arc<dyn Storage>, cert: &mut Certificate) 
     }
 }
 
-/// Serialize concurrent node refreshes and retain the shared selected instant.
+/// Serialize concurrent node refreshes. A failed fetch (None) may record
+/// backoff, but must preserve any window another node published meanwhile.
 pub(crate) async fn save(
     storage: &Arc<dyn Storage>,
     ct: &CancellationToken,
     cert: &Certificate,
-    mut info: Option<RenewalInfo>,
-    success: bool,
+    fresh: Option<&RenewalInfo>,
 ) -> Result<Option<RenewalInfo>> {
     let key = key(&cert.issuer_key, cert.leaf_hash());
     let guard = acquire_lock(
@@ -143,44 +147,34 @@ pub(crate) async fn save(
         &format!("ari_{}", crate::crypto::sha256_hex(key.as_bytes())),
     )
     .await?;
-    if let Some(fresh) = &mut info {
-        if let Some(previous) = &cert.ari
-            && previous.window_seen == fresh.window_seen
-        {
-            fresh.selected_time = previous.selected_time;
-        }
-        match storage.load(&key).await {
-            Ok(bytes) => {
-                let previous = decode(&bytes)?;
-                previous.check(cert)?;
-                if let Some(window) = previous.window
-                    && window.start == fresh.suggested_window_start
-                    && window.end == fresh.suggested_window_end
-                {
-                    fresh.selected_time = window.selected;
-                }
+    let previous = match storage.load(&key).await {
+        Ok(bytes) => {
+            let record = decode(&bytes)?;
+            record.check(cert)?;
+            if fresh.is_none() && record.refresh_after > OffsetDateTime::now_utc() {
+                return Ok(record.runtime());
             }
-            Err(Error::Storage(StorageError::NotFound(_))) => {}
-            Err(error) => return Err(error),
+            record.runtime()
         }
-    }
-    let refresh_after = if success {
-        info.as_ref()
-            .map(|info| info.refresh_after)
-            .unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::hours(6))
-    } else {
-        OffsetDateTime::now_utc() + time::Duration::hours(6)
+        Err(Error::Storage(StorageError::NotFound(_))) => None,
+        Err(error) => return Err(error),
     };
+    let previous = previous.as_ref().or(cert.ari.as_ref());
+    let refresh_after = fresh
+        .map(|info| info.refresh_after)
+        .unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::hours(6));
     let record = Record {
         version: 1,
         leaf: cert.leaf_hash().to_owned(),
         issuer: cert.issuer_key.clone(),
         expires: cert.info.as_ref().ok_or_else(invalid)?.not_after,
         refresh_after,
-        window: info.as_ref().map(|info| Window {
+        window: fresh.or(previous).map(|info| Window {
             start: info.suggested_window_start,
             end: info.suggested_window_end,
-            selected: info.selected_time,
+            selected: previous
+                .filter(|old| old.window_seen == info.window_seen)
+                .map_or(info.selected_time, |old| old.selected_time),
         }),
     };
     let bytes = serde_json::to_vec(&record).map_err(|_| invalid())?;

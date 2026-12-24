@@ -101,6 +101,57 @@ fn manager(storage: Arc<dyn Storage>, issuers: Vec<Arc<dyn Issuer>>) -> Arc<Conf
 }
 
 #[tokio::test]
+async fn renewal_replaces_only_the_matching_resource_even_with_overlapping_sans() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = manager(
+        certmagic::FileStorage::new(directory.path()),
+        vec![TestIssuer::new("ca")],
+    );
+    let ct = CancellationToken::new();
+    let shared = resource(&["one.example.com", "two.example.com"], false, false);
+    let shared_key = shared.names_key();
+    let single = resource(&["one.example.com"], false, false);
+    for (name, cert) in [(shared_key.as_str(), &shared), ("one.example.com", &single)] {
+        config.cert_store().save("ca", name, cert).await.unwrap();
+        config.cache_managed_certificate(&ct, name).await.unwrap();
+    }
+    let original = config
+        .cache()
+        .first_matching_certificate("two.example.com")
+        .unwrap();
+    config
+        .renew_cert_sync(&ct, "one.example.com", true)
+        .await
+        .unwrap();
+    assert!(config.cache().get_by_hash(original.hash()).is_some());
+    config
+        .renew_cert_sync(&ct, &shared_key, true)
+        .await
+        .unwrap();
+    assert!(config.cache().get_by_hash(original.hash()).is_none());
+    let (_, _, renewed) = config
+        .load_cert_resource_any_issuer(&shared_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        config
+            .cache()
+            .first_matching_certificate("two.example.com")
+            .unwrap()
+            .hash(),
+        renewed.hash()
+    );
+    assert_eq!(
+        config
+            .cache()
+            .get_all_matching_certs("one.example.com")
+            .len(),
+        2
+    );
+    config.cache().stop_and_wait().await;
+}
+
+#[tokio::test]
 async fn renewal_preserves_all_sans_and_persists_fallback_issuer_selection() {
     let directory = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = certmagic::FileStorage::new(directory.path());

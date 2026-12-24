@@ -312,21 +312,15 @@ enum Tick {
     Deadline,
 }
 
-/// Scan the cache and renew certificates inside their renewal window
-///. Forced renewal is driven by an OCSP
-/// revoked status; ARI-window jitter follows `currentlyInRenewalWindow`.
+/// Scan the cache for due ARI refreshes, renewals and revoked certificates.
 pub(crate) async fn renew_managed_certificates(cache: &Cache) {
     enqueue_renewals(cache, true);
 }
 
 fn enqueue_renewals(cache: &Cache, periodic: bool) {
-    for cert in cache.all_certs().into_iter().filter(|cert| cert.managed()) {
-        let Some(mut claim) = cache.claim_renewal(&cert, periodic) else {
-            continue;
-        };
+    for (cert, mut claim) in cache.claim_renewals(periodic) {
         let weak = Arc::downgrade(&cache.owned());
-        let observed = cert.clone();
-        let key = format!("{}/{}", cert.issuer_key, cert.leaf_hash());
+        let key = claim.key.clone();
         let submitted = cache.renew_jobs.submit(&key, move || {
             Box::pin(async move {
                 claim.started = true;
@@ -353,7 +347,19 @@ fn enqueue_renewals(cache: &Cache, periodic: bool) {
                     if compromised && !cfg.options.ocsp.replace_revoked {
                         return Ok(());
                     }
-                    cfg.schedule_ari_refresh(&cert);
+                    if cfg.options.disable_ari {
+                        // A policy change must also retire the old timer.
+                        if cert.ari.is_some() || cert.ari_retry_at.is_some() {
+                            cache.update_metadata(cert.hash(), |cached| {
+                                if cached.issuer_key == cert.issuer_key {
+                                    cached.ari = None;
+                                    cached.ari_retry_at = None;
+                                }
+                            });
+                        }
+                    } else {
+                        cfg.schedule_ari_refresh(&cert);
+                    }
                     if !compromised && !cfg.cert_needs_renewal(&cert) {
                         return Ok(());
                     }
@@ -379,8 +385,8 @@ fn enqueue_renewals(cache: &Cache, periodic: bool) {
                 result
             })
         });
-        if submitted.is_err() {
-            cache.defer_renewal(&observed);
+        if !matches!(submitted, Ok(true)) {
+            cache.defer_renewal(key);
         }
     }
 }

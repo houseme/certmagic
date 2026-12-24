@@ -1765,18 +1765,27 @@ impl Config {
         let identifiers = old_cert.identifiers()?;
         let compromised = compromised
             || old_resource.private_key_pem.is_empty()
-            || matches!(
-                self.ensure_not_revoked(&old_cert).await,
-                Err(Error::Certificate(crate::error::CertificateError::Revoked))
-            );
-        // Reuse ARI only for the identical authoritative certificate.
-        old_cert.ari = self
-            .cert_cache
-            .get_by_hash(old_cert.hash())
-            .and_then(|cached| cached.ari);
-        if !force && !compromised && !self.cert_needs_renewal(&old_cert) {
-            tracing::debug!(domain = %name, "renewal check: certificate does not need renewal");
-            return Ok(());
+            || match self.ensure_not_revoked(&old_cert).await {
+                Ok(()) => false,
+                Err(Error::Certificate(crate::error::CertificateError::Revoked)) => true,
+                Err(error) => return Err(error),
+            };
+        if !force && !compromised {
+            // Direct renewals may run before this node has populated its cache.
+            if !self.options.disable_ari {
+                old_cert.ari = self
+                    .cert_cache
+                    .get_by_hash(old_cert.hash())
+                    .filter(|cached| cached.issuer_key == issuer_key)
+                    .and_then(|cached| cached.ari);
+                if old_cert.ari.is_none() {
+                    self.restore_ari(&mut old_cert).await;
+                }
+            }
+            if !self.cert_needs_renewal(&old_cert) {
+                tracing::debug!(domain = %name, "renewal check: certificate does not need renewal");
+                return Ok(());
+            }
         }
 
         let remaining = old_cert
@@ -2227,7 +2236,7 @@ impl Config {
         };
         let preferred = found.0;
         let resource_name = found.2.resource_name.clone().unwrap_or(name.clone());
-        let first_error = match self.prepare_and_cache(ct, found.2).await {
+        let first_error = match self.prepare_and_cache(ct, found.2, false).await {
             Ok(cert) => return Ok(cert),
             Err(error) => error,
         };
@@ -2254,7 +2263,7 @@ impl Config {
                 }
                 cert.issuer_key = issuer.issuer_key();
                 cert.resource_name = Some(resource_name.clone());
-                if let Ok(cert) = self.prepare_and_cache(ct, cert).await {
+                if let Ok(cert) = self.prepare_and_cache(ct, cert, false).await {
                     return Ok(cert);
                 }
             }
@@ -2266,6 +2275,7 @@ impl Config {
         &self,
         ct: &CancellationToken,
         mut cert: Certificate,
+        replace: bool,
     ) -> Result<Certificate> {
         self.ensure_not_revoked(&cert).await?;
         self.restore_ari(&mut cert).await;
@@ -2273,20 +2283,9 @@ impl Config {
         if ct.is_cancelled() {
             return Err(Error::Internal("context canceled".into()));
         }
-        self.cache_managed_resource(cert)
-    }
-
-    fn cache_managed_resource(&self, mut cert: Certificate) -> Result<Certificate> {
-        cert.managed = true;
-        // Retain runtime metadata while preserving this load's issuer identity
-        // and managed status, including chains previously imported manually.
-        if let Some(cached) = self.cert_cache.get_by_hash(cert.hash())
-            && cached.issuer_key == cert.issuer_key
-        {
-            cert.ari = cached.ari;
-            cert.ari_retry_at = cached.ari_retry_at;
-        }
-        let cert = self.cert_cache.publish_managed(cert, None)?;
+        let cert = self
+            .cert_cache
+            .publish_managed(cert, replace, !self.options.disable_ari)?;
         self.schedule_ari_refresh(&cert);
         Ok(cert)
     }
@@ -2348,32 +2347,18 @@ impl Config {
         }
     }
 
-    /// Reload a managed certificate from storage and swap it into the cache
-    ///.
+    /// Reload the managed resource identified by its storage name, leaving
+    /// other certificates with overlapping SANs in the cache.
     pub async fn reload_managed_certificate(
         &self,
-        _ct: &CancellationToken,
+        ct: &CancellationToken,
         domain: &str,
     ) -> Result<Certificate> {
-        let name = normalized_name(domain);
-        let (_, _, mut fresh) = self.load_cert_resource_any_issuer(&name).await?;
-        self.ensure_not_revoked(&fresh).await?;
-        self.restore_ari(&mut fresh).await;
-        self.prepare_certificate(_ct, &mut fresh).await?;
-        let old = self
-            .cert_cache
-            .get_all_matching_certs(&name)
-            .into_iter()
-            .find(|c| c.managed());
-        if let Some(old) = &old
-            && old.hash() == fresh.hash()
-        {
-            fresh.ari = old.ari.clone();
-            fresh.ari_retry_at = old.ari_retry_at;
+        if ct.is_cancelled() {
+            return Err(Error::Internal("context canceled".into()));
         }
-        let fresh = self.cert_cache.publish_managed(fresh, old.as_ref())?;
-        self.schedule_ari_refresh(&fresh);
-        Ok(fresh)
+        let (_, _, fresh) = self.load_cert_resource_any_issuer(domain).await?;
+        self.prepare_and_cache(ct, fresh, true).await
     }
 
     /// Revoke the stored certificate for `name` via the first issuer that
@@ -2915,6 +2900,103 @@ mod orchestration_tests {
     }
 
     #[tokio::test]
+    async fn late_ari_result_cannot_cross_issuer_on_same_chain() {
+        let (config, _dir, issuer) = ari_test_config(false);
+        let ct = CancellationToken::new();
+        let name = "issuer-change.example.test";
+        config.obtain_cert_sync(&ct, name).await.unwrap();
+        let (_, _, mut cert) = config.load_cert_resource_any_issuer(name).await.unwrap();
+        let cache = config.cache();
+        cache.publish_managed(cert.clone(), false, true).unwrap();
+        config.schedule_ari_refresh(&cert);
+        // The spawned job has not been polled on this current-thread runtime.
+        cert.issuer_key = "other-issuer".into();
+        cache.publish_managed(cert.clone(), true, true).unwrap();
+        cache.ari_jobs.wait(cert.hash()).await;
+        assert_eq!(issuer.refreshes.load(Ordering::SeqCst), 1);
+        let cached = cache.get_by_hash(cert.hash()).unwrap();
+        assert!(cached.ari.is_none() && cached.ari_retry_at.is_none());
+        cache.stop_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn failed_ari_refresh_keeps_another_nodes_persisted_window() {
+        let (config, _dir, _) = ari_test_config(true);
+        let ct = CancellationToken::new();
+        let name = "shared-ari.example.test";
+        config.obtain_cert_sync(&ct, name).await.unwrap();
+        let (_, _, mut cert) = config.load_cert_resource_any_issuer(name).await.unwrap();
+        let cache = config.cache();
+        cache.publish_managed(cert.clone(), false, true).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let shared = crate::certificate::RenewalInfo::from_suggested_window(
+            now + time::Duration::days(1),
+            now + time::Duration::days(2),
+        );
+        let storage = config.ground_truth_storage();
+        crate::ari::save(&storage, &ct, &cert, Some(&shared))
+            .await
+            .unwrap();
+        config.schedule_ari_refresh(&cert);
+        cache.ari_jobs.wait(cert.hash()).await;
+        crate::ari::restore(&storage, &mut cert).await.unwrap();
+        assert_eq!(
+            cert.ari.as_ref().unwrap().selected_time,
+            shared.selected_time
+        );
+        assert_eq!(
+            cache
+                .get_by_hash(cert.hash())
+                .unwrap()
+                .ari
+                .unwrap()
+                .selected_time,
+            shared.selected_time
+        );
+        cache.stop_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn cold_renewal_uses_durable_ari_for_the_authoritative_leaf() {
+        let (config, _dir, issuer) = ari_test_config(false);
+        let ct = CancellationToken::new();
+        let name = "cold.example.test";
+        config.obtain_cert_sync(&ct, name).await.unwrap();
+        let (_, _, cert) = config.load_cert_resource_any_issuer(name).await.unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let due = crate::certificate::RenewalInfo::from_suggested_window(
+            now - time::Duration::hours(2),
+            now - time::Duration::hours(1),
+        );
+        crate::ari::save(&config.ground_truth_storage(), &ct, &cert, Some(&due))
+            .await
+            .unwrap();
+        assert_eq!(config.cache().size(), 0);
+        config.renew_cert_sync(&ct, name, false).await.unwrap();
+        assert_eq!(issuer.issued.load(Ordering::SeqCst), 2);
+        config.cache().stop_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn renewal_stops_before_issuance_when_revocation_storage_is_unreadable() {
+        let (config, dir, issuer) = ari_test_config(false);
+        let ct = CancellationToken::new();
+        let name = "revocation.example.test";
+        config.obtain_cert_sync(&ct, name).await.unwrap();
+        let (_, _, cert) = config.load_cert_resource_any_issuer(name).await.unwrap();
+        // A directory at a record path causes a read error even when running as root.
+        tokio::fs::create_dir_all(dir.path().join(revocation_key(&cert).unwrap()))
+            .await
+            .unwrap();
+        let result = config.renew_cert_sync(&ct, name, true).await;
+        assert_eq!(issuer.issued.load(Ordering::SeqCst), 1);
+        assert!(result.is_err());
+        let (_, _, current) = config.load_cert_resource_any_issuer(name).await.unwrap();
+        assert_eq!(current.hash(), cert.hash());
+        config.cache().stop_and_wait().await;
+    }
+
+    #[tokio::test]
     async fn review_ari_renewal_survives_authoritative_storage_recheck() {
         let (config, _dir, issuer) = ari_test_config(false);
         let ct = CancellationToken::new();
@@ -2948,7 +3030,11 @@ mod orchestration_tests {
         let (base, _dir, issuer) = ari_test_config(false);
         let mut options = (*base.options).clone();
         options.disable_ari = true;
-        let config = Config::new(Arc::clone(base.cache()), options).unwrap();
+        let config = Config::new(
+            Cache::new_without_maintenance(Default::default()).unwrap(),
+            options,
+        )
+        .unwrap();
         config
             .manage_sync(
                 &CancellationToken::new(),
@@ -2966,7 +3052,16 @@ mod orchestration_tests {
             end,
         ));
         assert!(!config.cert_needs_renewal(&cert));
-        tokio::task::yield_now().await;
+        // A shared cache may still carry deadlines from its previous policy.
+        let cache = config.cache();
+        cache.update_metadata(cert.hash(), |cached| cached.ari = cert.ari.clone());
+        assert_eq!(cache.maintenance_delay(), Some(std::time::Duration::ZERO));
+        cache.renew_managed_certificates().await;
+        cache
+            .renew_jobs
+            .wait(&format!("{}/{}", cert.issuer_key, cert.leaf_hash()))
+            .await;
+        assert_eq!(cache.maintenance_delay(), None);
         assert_eq!(issuer.refreshes.load(Ordering::SeqCst), 0);
         config.cache().stop_and_wait().await;
     }

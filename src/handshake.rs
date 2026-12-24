@@ -474,7 +474,7 @@ impl Config {
         if self.options.disable_ari {
             return;
         }
-        let Some(cert) = self.cert_cache.claim_ari_refresh(cert.hash()) else {
+        let Some(cert) = self.cert_cache.claim_ari_refresh(cert) else {
             return;
         };
         let Some(issuer) = self
@@ -490,21 +490,18 @@ impl Config {
         let storage = self.ground_truth_storage();
         let ct = cache.stop_token();
         let hash = cert.hash().to_owned();
+        let claim = cert.ari_retry_at;
         let admitted = self.cert_cache.ari_jobs.submit(&hash, move || Box::pin(async move {
             let result = tokio::select! {
                 biased;
                 () = ct.cancelled() => return Ok(()),
                 result = tokio::time::timeout(Duration::from_secs(30), issuer.get_renewal_info(&ct, &cert)) => result,
             };
-            let success = matches!(&result, Ok(Ok(_)));
-            let candidate = match result {
-                Ok(Ok(ari)) => Some(ari),
-                _ => cert.ari.clone(),
-            };
+            let candidate = result.ok().and_then(Result::ok);
             let saved = tokio::select! {
                 biased;
                 () = ct.cancelled() => return Ok(()),
-                saved = tokio::time::timeout(Duration::from_secs(5), crate::ari::save(&storage, &ct, &cert, candidate.clone(), success)) => saved,
+                saved = tokio::time::timeout(Duration::from_secs(5), crate::ari::save(&storage, &ct, &cert, candidate.as_ref())) => saved,
             };
             let ari = match saved {
                 Ok(Ok(info)) => info,
@@ -517,17 +514,21 @@ impl Config {
                     candidate
                 }
             };
-            if success && let Some(ari) = ari {
+            if let Some(ari) = ari {
                 cache.update_metadata(cert.hash(), |cached| {
-                    cached.ari = Some(ari);
-                    cached.ari_retry_at = None;
+                    if cached.issuer_key == cert.issuer_key && cached.ari_retry_at == claim {
+                        cached.ari = Some(ari);
+                        cached.ari_retry_at = None;
+                    }
                 });
             }
             Ok(())
         }));
-        if admitted.is_err() {
+        if !matches!(admitted, Ok(true)) {
             self.cert_cache.update_metadata(&hash, |cert| {
-                cert.ari_retry_at = Some(ctx_now() + time::Duration::minutes(1));
+                if cert.ari_retry_at == claim {
+                    cert.ari_retry_at = Some(ctx_now() + time::Duration::minutes(1));
+                }
             });
         }
     }
