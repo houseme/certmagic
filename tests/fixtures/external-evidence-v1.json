@@ -1,0 +1,34 @@
+{
+  "schema": "certmagic.external-evidence/v1",
+  "run": {
+    "capability": "<zerossl-rest|zerossl-acme|public-http-01|public-tls-alpn-01|distributed-http-01|dns-01|ocsp>",
+    "status": "<pass|fail|not-run>",
+    "started_at_utc": "<RFC3339>",
+    "finished_at_utc": "<RFC3339>",
+    "repository_revision": "<git commit, or redacted>",
+    "runner": "<operator-controlled identifier>"
+  },
+  "subject": {
+    "provider": "<CA/provider or local fixture>",
+    "endpoint_class": "<disposable non-production>",
+    "domain": "<keep outside repository logs>",
+    "node_count": "<integer or null>"
+  },
+  "contract": {
+    "confirmation": "not recorded",
+    "credential_source": "environment or secret manager; value not recorded",
+    "challenge_url": "<keep outside repository logs>",
+    "expected_body": "not recorded"
+  },
+  "evidence": {
+    "order_id": "<redacted or provider identifier>",
+    "certificate_id": "<redacted or provider identifier>",
+    "observations": ["<short, non-secret observation>"]
+  },
+  "cleanup": {
+    "certificate_revoked": "<yes|no|not-applicable|unknown>",
+    "temporary_storage_removed": "<yes|no|not-applicable|unknown>",
+    "cleanup_status": "<pass|fail|not-run>",
+    "notes": "<no API keys, private keys, tokens, challenge bodies, or internal addresses>"
+  }
+}
