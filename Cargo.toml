@@ -17,7 +17,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 # async runtime
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util", "signal"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util", "signal"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures = "0.3.34"
 
@@ -39,7 +39,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["form", "h
 # serialization / errors / logging
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tracing = "0.1.45"
 async-trait = "0.1.92"
 
@@ -57,13 +57,14 @@ redis = { version = "1.8.5", optional = true, default-features = false, features
 
 etcd-client = { version = "0.21.1", optional = true, default-features = false, features = ["tls-webpki-roots"] }
 
-aws-sdk-s3 = { version = "1.166.0", optional = true, default-features = false, features = ["rt-tokio"] }
-aws-sdk-secretsmanager = { version = "1.133.0", optional = true, default-features = false, features = ["rt-tokio"] }
-aws-smithy-http-client = { version = "1.6.1", optional = true, default-features = false, features = ["rt-tokio"] }
+aws-sdk-s3 = { version = "1.167.0", optional = true, default-features = false, features = ["rt-tokio"] }
+aws-sdk-secretsmanager = { version = "1.134.0", optional = true, default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1.6.2", optional = true, default-features = false, features = ["rt-tokio"] }
 
 [dev-dependencies]
+regex = "1.13.2"
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["test-util"] }
+tokio = { version = "1.55.0", features = ["test-util"] }
 
 [features]
 # AWS-LC-RS provides TLS, ACME and certificate cryptography. Enable it
@@ -88,8 +89,7 @@ aws-lc-rs = [
     "x509-parser/verify-aws",
 ]
 # RSA key generation uses RustCrypto's RSA implementation and rcgen's
-# selected signing backend for CSR generation. It is intentionally opt-in:
-# RustSec RUSTSEC-2023-0071 has no upstream fixed release yet.
+# selected signing backend for CSR generation. It remains opt-in.
 rsa = ["dep:rsa", "aws-lc-rs", "rcgen/aws_lc_rs"]
 file-storage = []
 redis-storage = ["dep:redis"]
