@@ -16,6 +16,7 @@ use certmagic::{Config, ConfigOptions, ZeroSslApiIssuer};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+#[ignore = "requires an approved disposable domain and explicit network confirmation"]
 async fn zerossl_rest_issue_and_revoke() {
     if std::env::var("CERTMAGIC_EXTERNAL_CONFIRM").as_deref() != Ok("I_UNDERSTAND_EXTERNAL_NETWORK")
     {
@@ -37,7 +38,8 @@ async fn zerossl_rest_issue_and_revoke() {
 
     let issuer = ZeroSslApiIssuer::new(api_key);
     let storage = FileStorage::new(storage_dir);
-    let cache = certmagic::Cache::new(Default::default()).expect("create cache");
+    let cache =
+        certmagic::Cache::new_without_maintenance(Default::default()).expect("create cache");
     let config = Config::new(
         cache,
         ConfigOptions {
@@ -49,13 +51,29 @@ async fn zerossl_rest_issue_and_revoke() {
     .expect("create external ZeroSSL config");
 
     let ct = CancellationToken::new();
-    config
-        .manage_sync(&ct, std::slice::from_ref(&domain))
+    // Only static progress markers reach the evidence collector. Never
+    // revoke a certificate loaded from a previous run in operator storage.
+    println!("\ncertmagic:issuance-started");
+    let issued = config
+        .obtain_cert_sync(&ct, &domain)
         .await
-        .expect("ZeroSSL REST issuance failed");
+        .unwrap_or_else(|_| panic!("ZeroSSL REST issuance failed"));
+    assert!(
+        !issued.is_empty(),
+        "refusing to revoke an existing certificate"
+    );
+    println!("certmagic:issued");
 
     config
         .revoke_cert(&ct, &domain, certmagic::RevocationReason::Unspecified, true)
         .await
-        .expect("ZeroSSL REST revocation failed");
+        .unwrap_or_else(|_| panic!("ZeroSSL REST revocation failed"));
+    println!("certmagic:revoked");
+    config.cache().stop_and_wait().await;
+    drop(config);
+    if let Some(dir) = temporary_storage {
+        dir.close()
+            .unwrap_or_else(|_| panic!("temporary storage cleanup failed"));
+        println!("certmagic:completed");
+    }
 }

@@ -42,13 +42,18 @@ Modes:
   --print-evidence-template
              Print the redacted, versioned operator evidence-record template.
   --validate-evidence RECORD.json
-             Validate a redacted evidence record offline; reject credentials,
-             challenge bodies, private addresses, and schema drift.
+             Check the v1 schema and redaction rules offline (templates allowed).
+  --validate-run RECORD.json
+             Check a completed, failed or skipped manual report offline.
+             Reject templates, inconsistent stages and arbitrary text.
+  --collect-evidence MODE
+             Run a confirmed manual lane and print only its redacted JSON.
+             Use a fresh disposable domain and temporary storage.
   --help     Show this help.
 
 External modes never run by default. They require
 CERTMAGIC_EXTERNAL_CONFIRM=I_UNDERSTAND_EXTERNAL_NETWORK. See
-docs/04-external-validation.md for each environment variable contract.
+EXTERNAL_VALIDATION.md for the operator and evidence contracts.
 USAGE
 }
 
@@ -91,12 +96,12 @@ case "${1:-}" in
   --print-evidence-template)
     mode="print-evidence-template"
     ;;
-  --validate-evidence)
+  --validate-evidence|--validate-run|--collect-evidence)
     if [[ $# -ne 2 ]]; then
-      echo "--validate-evidence requires exactly one JSON record path" >&2
+      echo "evidence commands require exactly one argument" >&2
       exit 2
     fi
-    mode="validate-evidence"
+    mode="${1#--}"
     evidence_record="$2"
     ;;
   --help|-h)
@@ -162,6 +167,7 @@ validate_public_http_url() {
   authority="${authority%%/*}"
   authority="${authority%%\?*}"
   authority="${authority%%#*}"
+  authority="$(printf '%s' "$authority" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
   if [[ -z "$authority" || "$authority" =~ [^A-Za-z0-9.:[\]-] \
     || "$authority" =~ (^|:)localhost(\.|:|$) \
     || "$authority" =~ (^|:)0\.0\.0\.0(:|$) \
@@ -215,6 +221,7 @@ validate_domain() {
   local name="$1" value="$2"
   local IFS=.
   local -a labels
+  validate_public_http_url "$name" "https://$value"
   read -r -a labels <<<"$value"
   if [[ "$value" != *.* || ${#value} -gt 253 || "$value" =~ [^A-Za-z0-9.-] \
     || "$value" == .* || "$value" == *. || "$value" == "*."* \
@@ -244,9 +251,8 @@ print_evidence_template() {
   cat "$repo_root/tests/fixtures/external-evidence-v1.json"
 }
 
-run_validate_evidence() {
-  require_command cargo
-  cargo run --quiet --locked --offline --example validate_external_evidence -- "$evidence_record"
+evidence_tool() {
+  cargo run --quiet --locked --offline --example validate_external_evidence -- "$@"
 }
 
 run_contract_check() {
@@ -306,7 +312,7 @@ run_contract_check() {
       validate_expected_body CERTMAGIC_PUBLIC_HTTP01_EXPECTED "$CERTMAGIC_PUBLIC_HTTP01_EXPECTED"
       ;;
     *)
-      echo "unsupported contract-check mode: $contract_target" >&2
+      echo "unsupported contract-check mode" >&2
       exit 2
       ;;
   esac
@@ -319,10 +325,11 @@ run_public_http01() {
   require_env CERTMAGIC_PUBLIC_HTTP01_URL
   require_env CERTMAGIC_PUBLIC_HTTP01_EXPECTED
   validate_public_http_url CERTMAGIC_PUBLIC_HTTP01_URL "$CERTMAGIC_PUBLIC_HTTP01_URL"
+  validate_challenge_url CERTMAGIC_PUBLIC_HTTP01_URL "$CERTMAGIC_PUBLIC_HTTP01_URL"
   validate_expected_body CERTMAGIC_PUBLIC_HTTP01_EXPECTED "$CERTMAGIC_PUBLIC_HTTP01_EXPECTED"
   validate_timeout CERTMAGIC_PUBLIC_HTTP01_TIMEOUT "${CERTMAGIC_PUBLIC_HTTP01_TIMEOUT:-15}"
   local body
-  body="$(curl --fail --silent --show-error --noproxy '*' \
+  body="$(curl --fail --silent --noproxy '*' \
     --max-time "${CERTMAGIC_PUBLIC_HTTP01_TIMEOUT:-15}" \
     "$CERTMAGIC_PUBLIC_HTTP01_URL")" || {
     echo "public HTTP-01 request failed" >&2
@@ -335,28 +342,29 @@ run_public_http01() {
   echo "public HTTP-01 smoke passed"
 }
 
-run_public_tls_alpn01() {
+run_public_tls_alpn01() (
   require_external_confirmation
   require_command openssl
+  require_command timeout
   require_env CERTMAGIC_PUBLIC_TLSALPN_HOST
   local port="${CERTMAGIC_PUBLIC_TLSALPN_PORT:-443}"
   validate_domain CERTMAGIC_PUBLIC_TLSALPN_HOST "$CERTMAGIC_PUBLIC_TLSALPN_HOST"
   validate_port CERTMAGIC_PUBLIC_TLSALPN_PORT "$port"
   local output
   output="$(mktemp "${TMPDIR:-/tmp}/certmagic-tls-alpn.XXXXXX")"
-  trap 'rm -f "$output"' RETURN
-  if ! openssl s_client -connect "${CERTMAGIC_PUBLIC_TLSALPN_HOST}:${port}" \
+  trap 'rm -f "$output"' EXIT
+  if ! timeout 20 openssl s_client -connect "${CERTMAGIC_PUBLIC_TLSALPN_HOST}:${port}" \
     -servername "$CERTMAGIC_PUBLIC_TLSALPN_HOST" -alpn acme-tls/1 \
-    -brief < /dev/null >"$output" 2>&1; then
+    < /dev/null >"$output" 2>&1; then
     echo "public TLS-ALPN-01 connection failed" >&2
-    exit 1
+    exit 3
   fi
-  if ! grep -Fq 'ALPN protocol: acme-tls/1' "$output"; then
+  if ! grep -Fxq 'ALPN protocol: acme-tls/1' "$output"; then
     echo "public TLS-ALPN-01 endpoint did not negotiate acme-tls/1" >&2
-    exit 1
+    exit 4
   fi
   echo "public TLS-ALPN-01 smoke passed"
-}
+)
 
 run_distributed_http01() {
   require_external_confirmation
@@ -383,7 +391,7 @@ run_distributed_http01() {
   for url in "${urls[@]}"; do
     validate_public_http_url CERTMAGIC_DISTRIBUTED_HTTP01_URLS "$url"
     validate_challenge_url CERTMAGIC_DISTRIBUTED_HTTP01_URLS "$url"
-    body="$(curl --fail --silent --show-error --noproxy '*' \
+    body="$(curl --fail --silent --noproxy '*' \
       --max-time "${CERTMAGIC_PUBLIC_HTTP01_TIMEOUT:-15}" "$url")" || {
       echo "distributed HTTP-01 request failed for one node" >&2
       exit 1
@@ -405,26 +413,66 @@ run_zerossl_rest() {
   # Email validation is intentionally operator-mediated by ZeroSSL; the test
   # blocks while the certificate is pending and then revokes it on success.
   cargo test --locked --features integration-tests --test external_zerossl \
-    -- --nocapture
+    -- --ignored --exact zerossl_rest_issue_and_revoke --nocapture
 }
 
 run_zerossl_acme_contract() {
   require_external_confirmation
-  external_domain
-  require_env ZEROSSL_API_KEY
-  require_env CERTMAGIC_EXTERNAL_EMAIL
-  require_env CERTMAGIC_PUBLIC_HTTP01_URL
-  require_env CERTMAGIC_PUBLIC_HTTP01_EXPECTED
-  cat <<'MSG'
-ZeroSSL ACME/EAB preflight passed. Start the application that owns the public
-HTTP-01 listener, then run the ACME issuance operation with:
+  contract_target=zerossl-acme
+  run_contract_check
+  echo "ZeroSSL ACME/EAB preflight only. Issuance was not run."
+}
 
-  ZEROSSL_API_KEY=<redacted> CERTMAGIC_EXTERNAL_EMAIL=<redacted> \
-  CERTMAGIC_EXTERNAL_DOMAIN=<domain> CERTMAGIC_EXTERNAL_CONFIRM=\
-I_UNDERSTAND_EXTERNAL_NETWORK
-
-The preflight does not contact ZeroSSL and does not claim issuance evidence.
-MSG
+collect_evidence() {
+  require_external_confirmation
+  local lane="$1" runner="$repo_root/tests/external-validation.sh"
+  local outcome=blocked result=1 started revision phase
+  case "$lane" in
+    zerossl-rest|zerossl-acme|public-http-01|public-tls-alpn-01|distributed-http-01) ;;
+    *) echo "unsupported evidence lane" >&2; exit 2 ;;
+  esac
+  revision="$(git rev-parse HEAD)"
+  # Build the offline reporter before spending any provider quota.
+  cargo build --quiet --locked --offline --example validate_external_evidence
+  started="$(date -u +%FT%TZ)"
+  if "$runner" --contract-check "$lane" >/dev/null 2>&1; then
+    case "$lane" in
+      zerossl-acme)
+        outcome=preflight
+        result=0
+        ;;
+      zerossl-rest)
+        # An empty or filtered Cargo test run must never imply issuance.
+        unset CERTMAGIC_EXTERNAL_STORAGE
+        if phase=$("$runner" --zerossl-rest 2>&1 | awk '
+          /^certmagic:issuance-started$/ { state = "issuance-failed" }
+          /^certmagic:issued$/ && state == "issuance-failed" { state = "revocation-failed" }
+          /^certmagic:revoked$/ && state == "revocation-failed" { state = "removal-failed" }
+          /^certmagic:completed$/ && state == "removal-failed" { state = "completed" }
+          END { print state }
+        '); then
+          if [[ "$phase" == completed ]]; then result=0; fi
+        elif [[ "$phase" == completed ]]; then
+          phase=blocked
+        fi
+        outcome="${phase:-blocked}"
+        ;;
+      *)
+        if "$runner" "--$lane" >/dev/null 2>&1; then
+          outcome=passed
+          result=0
+        else
+          case "$lane:$?" in
+            public-tls-alpn-01:3) outcome=connection-failed ;;
+            public-tls-alpn-01:4) outcome=alpn-not-negotiated ;;
+            *) outcome=failed ;;
+          esac
+        fi
+        ;;
+    esac
+  fi
+  evidence_tool --render "$lane" "$outcome" "$started" "$(date -u +%FT%TZ)" "$revision"
+  return "$result"
 }
 
 run_loopback_challenges() {
@@ -434,7 +482,9 @@ run_loopback_challenges() {
 
 case "$mode" in
   print-evidence-template) print_evidence_template; exit 0 ;;
-  validate-evidence) run_validate_evidence; exit 0 ;;
+  validate-evidence) evidence_tool "$evidence_record"; exit 0 ;;
+  validate-run) evidence_tool --validate-run "$evidence_record"; exit 0 ;;
+  collect-evidence) collect_evidence "$evidence_record"; exit 0 ;;
   contract-check) run_contract_check; exit 0 ;;
   public-http-01) run_public_http01; exit 0 ;;
   public-tls-alpn-01) run_public_tls_alpn01; exit 0 ;;

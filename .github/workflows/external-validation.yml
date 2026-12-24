@@ -1,13 +1,11 @@
 name: External validation (manual)
 
-# This workflow is deliberately manual-only.  It is not part of pull-request,
-# push, release, or reusable CI; running it can consume CA quota and make
-# requests to operator-owned public infrastructure.
+# Manual only. A run may consume CA quota or contact a public endpoint.
 on:
   workflow_dispatch:
     inputs:
       lane:
-        description: External validation lane to run
+        description: External validation lane (ZeroSSL ACME is preflight only)
         required: true
         type: choice
         options:
@@ -16,33 +14,26 @@ on:
           - public-http-01
           - public-tls-alpn-01
           - distributed-http-01
+      confirm:
+        description: I approve this run on a disposable domain and have a cleanup plan
+        required: true
+        default: false
+        type: boolean
       domain:
-        description: Disposable DNS name (never a production hostname)
-        required: false
-        type: string
-      public_http01_url:
-        description: Public HTTP-01 challenge URL, when required
-        required: false
+        description: Optional non-secret disposable DNS name for ZeroSSL
         type: string
       public_tlsalpn_host:
-        description: Public TLS-ALPN-01 host, when required
-        required: false
+        description: Optional non-secret TLS-ALPN host
         type: string
       public_tlsalpn_port:
-        description: Public TLS-ALPN-01 port (defaults to 443)
-        required: false
-        default: "443"
-        type: string
-      distributed_http01_urls:
-        description: Space-separated URLs for at least two distinct node paths
-        required: false
+        description: Optional TLS-ALPN port (defaults to 443)
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: external-validation-${{ github.repository }}-${{ github.ref }}
+  group: external-validation-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -50,47 +41,51 @@ jobs:
     name: ${{ inputs.lane }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Create this environment with required reviewers and put the short-lived
-    # secrets below in the environment, not in repository-wide secrets.
+    # Configure required reviewers and short-lived environment secrets.
     environment:
       name: external-validation
-    env:
-      # This is the wrapper's explicit safety switch, not a credential.  The
-      # protected environment above is the second, human approval gate.
-      CERTMAGIC_EXTERNAL_CONFIRM: I_UNDERSTAND_EXTERNAL_NETWORK
-      CERTMAGIC_EXTERNAL_DOMAIN: ${{ inputs.domain }}
-      CERTMAGIC_PUBLIC_HTTP01_URL: ${{ inputs.public_http01_url }}
-      CERTMAGIC_PUBLIC_TLSALPN_HOST: ${{ inputs.public_tlsalpn_host }}
-      CERTMAGIC_PUBLIC_TLSALPN_PORT: ${{ inputs.public_tlsalpn_port }}
-      CERTMAGIC_DISTRIBUTED_HTTP01_URLS: ${{ inputs.distributed_http01_urls }}
-      # These values must be configured as environment secrets.  The wrapper
-      # never prints them and the workflow does not upload command output as
-      # an artifact.
-      ZEROSSL_API_KEY: ${{ secrets.ZEROSSL_API_KEY }}
-      CERTMAGIC_EXTERNAL_EMAIL: ${{ secrets.CERTMAGIC_EXTERNAL_EMAIL }}
-      CERTMAGIC_PUBLIC_HTTP01_EXPECTED: ${{ secrets.CERTMAGIC_PUBLIC_HTTP01_EXPECTED }}
     steps:
+      - name: Require explicit approval
+        if: ${{ !inputs.confirm }}
+        run: exit 2
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 1
-
       - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare the reporter before loading provider credentials
+        run: cargo build --locked --example validate_external_evidence
+      - name: Build the REST fixture without provider credentials
+        if: inputs.lane == 'zerossl-rest'
+        run: cargo test --locked --features integration-tests --test external_zerossl --no-run
 
-      - name: Run selected external validation lane
-        # The input is constrained by workflow_dispatch's choice type.  Keep
-        # it in an environment variable rather than interpolating it into a
-        # shell fragment, and let the validation wrapper enforce all contracts.
+      - name: Run selected lane with protected inputs
+        id: validation
         env:
+          CARGO_NET_OFFLINE: "true"
           CERTMAGIC_VALIDATION_LANE: ${{ inputs.lane }}
+          CERTMAGIC_EXTERNAL_CONFIRM: I_UNDERSTAND_EXTERNAL_NETWORK
+          CERTMAGIC_EXTERNAL_DOMAIN: ${{ startsWith(inputs.lane, 'zerossl-') && (inputs.domain || secrets.CERTMAGIC_EXTERNAL_DOMAIN) || '' }}
+          CERTMAGIC_PUBLIC_HTTP01_URL: ${{ (inputs.lane == 'public-http-01' || inputs.lane == 'zerossl-acme') && secrets.CERTMAGIC_PUBLIC_HTTP01_URL || '' }}
+          CERTMAGIC_PUBLIC_TLSALPN_HOST: ${{ inputs.lane == 'public-tls-alpn-01' && (inputs.public_tlsalpn_host || secrets.CERTMAGIC_PUBLIC_TLSALPN_HOST) || '' }}
+          CERTMAGIC_PUBLIC_TLSALPN_PORT: ${{ inputs.public_tlsalpn_port || vars.CERTMAGIC_PUBLIC_TLSALPN_PORT }}
+          CERTMAGIC_DISTRIBUTED_HTTP01_URLS: ${{ inputs.lane == 'distributed-http-01' && secrets.CERTMAGIC_DISTRIBUTED_HTTP01_URLS || '' }}
+          ZEROSSL_API_KEY: ${{ startsWith(inputs.lane, 'zerossl-') && secrets.ZEROSSL_API_KEY || '' }}
+          CERTMAGIC_EXTERNAL_EMAIL: ${{ inputs.lane == 'zerossl-acme' && secrets.CERTMAGIC_EXTERNAL_EMAIL || '' }}
+          CERTMAGIC_PUBLIC_HTTP01_EXPECTED: ${{ (endsWith(inputs.lane, 'http-01') || inputs.lane == 'zerossl-acme') && secrets.CERTMAGIC_PUBLIC_HTTP01_EXPECTED || '' }}
+        run: |
+          ./tests/external-validation.sh --collect-evidence "$CERTMAGIC_VALIDATION_LANE" > "$RUNNER_TEMP/report.json"
+
+      - name: Include only the validated report in the job summary
+        if: ${{ !cancelled() && (steps.validation.outcome == 'success' || steps.validation.outcome == 'failure') }}
         run: |
           set -euo pipefail
-          case "$CERTMAGIC_VALIDATION_LANE" in
-            zerossl-rest|zerossl-acme|public-http-01|public-tls-alpn-01|distributed-http-01)
-              ./tests/external-validation.sh "--$CERTMAGIC_VALIDATION_LANE"
-              ;;
-            *)
-              echo "unsupported validation lane" >&2
-              exit 2
-              ;;
-          esac
+          ./tests/external-validation.sh --validate-run "$RUNNER_TEMP/report.json"
+          jq -r '.evidence.observations[]' "$RUNNER_TEMP/report.json"
+          {
+            echo '### External validation'
+            echo 'Read the operation statuses below. Preflight and routing checks do not prove issuance.'
+            echo '```json'
+            cat "$RUNNER_TEMP/report.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
