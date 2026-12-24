@@ -1,6 +1,7 @@
 #![cfg(feature = "redis-storage")]
-//! Explicitly run these against owned, ephemeral redis-server processes:
+//! Explicitly run these against an owned, ephemeral service per test:
 //! cargo test --features redis-storage --test redis_storage -- --include-ignored
+//! See REDIS_COMPATIBILITY.md for the pinned Valkey and Dragonfly fixtures.
 
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -12,14 +13,77 @@ use certmagic::{RedisStorage, RedisStorageOptions};
 use redis::aio::MultiplexedConnection;
 use tokio_util::sync::CancellationToken;
 
+const VALKEY: &str =
+    "valkey/valkey@sha256:918228e4ff7da6b3a4213cb18067f6e09d9f0503d0a08868699ba227cff71861";
+const DRAGONFLY: &str = "docker.dragonflydb.io/dragonflydb/dragonfly@sha256:af221b68138afb0b0238401c335493cfc2b060d577c5d6c018ddf6a29d3119f9";
+
+enum Instance {
+    Local {
+        child: Child,
+        directory: tempfile::TempDir,
+    },
+    Container {
+        id: String,
+        version: &'static str,
+    },
+}
+
 struct Server {
-    child: Child,
-    directory: tempfile::TempDir,
+    instance: Instance,
     port: u16,
+}
+
+fn docker(args: &[&str]) -> String {
+    let output = Command::new("docker")
+        .args(args)
+        .output()
+        .expect("Docker CLI required");
+    assert!(
+        output.status.success(),
+        "docker {} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 impl Server {
     async fn start() -> Self {
+        match std::env::var("CERTMAGIC_REDIS_PROVIDER").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("redis") => {}
+            Ok("valkey") => {
+                return Self::container(
+                    "valkey_version:8.1.5",
+                    &[
+                        VALKEY,
+                        "valkey-server",
+                        "--save",
+                        "",
+                        "--appendonly",
+                        "yes",
+                        "--appendfsync",
+                        "always",
+                    ],
+                )
+                .await;
+            }
+            Ok("dragonfly") => {
+                return Self::container(
+                    "dragonfly_version:df-v1.36.0",
+                    &[
+                        DRAGONFLY,
+                        "--logtostderr",
+                        "--version_check=false",
+                        "--proactor_threads=2",
+                        "--maxmemory=512mb",
+                        "--dir=/data",
+                        "--dbfilename=backup",
+                    ],
+                )
+                .await;
+            }
+            _ => panic!("CERTMAGIC_REDIS_PROVIDER must be redis, valkey or dragonfly"),
+        }
         for _ in 0..5 {
             let directory = tempfile::tempdir().unwrap();
             let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -27,11 +91,10 @@ impl Server {
             drop(reservation);
             let child = Self::spawn(directory.path(), port);
             let mut server = Self {
-                child,
-                directory,
+                instance: Instance::Local { child, directory },
                 port,
             };
-            match server.ready().await {
+            match server.start_and_wait().await {
                 Ok(()) => return server,
                 // Redis cannot inherit the reservation socket. Retry only the
                 // identifiable race with another ephemeral port allocation.
@@ -40,6 +103,29 @@ impl Server {
             }
         }
         panic!("could not reserve a Redis test port after five attempts")
+    }
+
+    async fn container(version: &'static str, image_and_args: &[&str]) -> Self {
+        let mut args = vec![
+            "create",
+            "--pull=never",
+            "--label",
+            "certmagic.redis-test=true",
+            "-p",
+            "127.0.0.1::6379",
+        ];
+        args.extend_from_slice(image_and_args);
+        // Own the container ID before any fallible start or readiness check.
+        let id = docker(&args);
+        let mut server = Self {
+            instance: Instance::Container { id, version },
+            port: 0,
+        };
+        server
+            .start_and_wait()
+            .await
+            .expect("container startup failed");
+        server
     }
     fn spawn(directory: &std::path::Path, port: u16) -> Child {
         let binary =
@@ -71,11 +157,26 @@ impl Server {
     fn url(&self) -> String {
         format!("redis://127.0.0.1:{}/", self.port)
     }
-    async fn ready(&mut self) -> Result<(), String> {
+    async fn start_and_wait(&mut self) -> Result<(), String> {
+        let identity = match &self.instance {
+            Instance::Local { child, .. } => format!("process_id:{}", child.id()),
+            Instance::Container { id, version } => {
+                docker(&["start", id]);
+                // Docker can assign a different ephemeral port after a restart.
+                self.port = docker(&["port", id, "6379/tcp"])
+                    .strip_prefix("127.0.0.1:")
+                    .expect("fixture must be loopback only")
+                    .parse()
+                    .unwrap();
+                version.to_string()
+            }
+        };
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(status) = self.child.try_wait().map_err(|error| error.to_string())? {
-                    let log = std::fs::read_to_string(self.directory.path().join("redis.log"))
+                if let Instance::Local { child, directory } = &mut self.instance
+                    && let Some(status) = child.try_wait().map_err(|error| error.to_string())?
+                {
+                    let log = std::fs::read_to_string(directory.path().join("redis.log"))
                         .unwrap_or_default();
                     return Err(format!("process exited with {status}: {log}"));
                 }
@@ -87,9 +188,7 @@ impl Server {
                         .arg("server")
                         .query_async::<String>(&mut connection)
                         .await
-                    && info
-                        .lines()
-                        .any(|line| line == format!("process_id:{}", self.child.id()))
+                    && info.lines().any(|line| line == identity)
                 {
                     return Ok(());
                 }
@@ -106,13 +205,32 @@ impl Server {
             .await
             .unwrap()
     }
-    async fn restart(&mut self) {
-        if self.child.try_wait().unwrap().is_none() {
-            self.child.kill().unwrap();
+    async fn require_password(&self, password: &str) {
+        redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("requirepass")
+            .arg(password)
+            .query_async::<()>(&mut self.raw().await)
+            .await
+            .unwrap();
+    }
+    fn kill(&mut self) {
+        match &mut self.instance {
+            Instance::Local { child, .. } => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            Instance::Container { id, .. } => {
+                docker(&["kill", id]);
+            }
         }
-        self.child.wait().unwrap();
-        self.child = Self::spawn(self.directory.path(), self.port);
-        self.ready().await.expect("Redis restart failed");
+    }
+    async fn restart(&mut self) {
+        self.kill();
+        if let Instance::Local { child, directory } = &mut self.instance {
+            *child = Self::spawn(directory.path(), self.port);
+        }
+        self.start_and_wait().await.expect("Redis restart failed");
     }
     async fn storage(&self, namespace: &str) -> Arc<RedisStorage> {
         RedisStorage::connect(&self.url(), options(namespace))
@@ -122,8 +240,15 @@ impl Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.instance {
+            Instance::Local { child, .. } => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Instance::Container { id, .. } => {
+                let _ = Command::new("docker").args(["rm", "-fv", id]).output();
+            }
+        }
     }
 }
 fn options(namespace: &str) -> RedisStorageOptions {
@@ -148,7 +273,7 @@ fn data_key(namespace: &str, key: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn values_prefixes_stat_and_namespace_isolation() {
     let server = Server::start().await;
     let storage = server.storage("one[*]").await;
@@ -181,7 +306,7 @@ async fn values_prefixes_stat_and_namespace_isolation() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn scan_pagination_and_literal_globs_cannot_escape_prefixes() {
     let server = Server::start().await;
     let storage = server.storage("scan").await;
@@ -202,8 +327,19 @@ async fn scan_pagination_and_literal_globs_cannot_escape_prefixes() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn records_survive_redis_restart_and_have_no_expiry() {
+    // Acknowledged writes must survive SIGKILL without any explicit checkpoint.
+    restart_roundtrip(false).await;
+}
+
+#[tokio::test]
+#[ignore = "starts an isolated Redis-compatible service"]
+async fn records_survive_explicit_save_and_restart() {
+    restart_roundtrip(true).await;
+}
+
+async fn restart_roundtrip(checkpoint: bool) {
     let mut server = Server::start().await;
     let storage = server.storage("durable").await;
     storage
@@ -217,6 +353,12 @@ async fn records_survive_redis_restart_and_have_no_expiry() {
         .await
         .unwrap();
     assert_eq!(ttl, -1);
+    if checkpoint {
+        redis::cmd("SAVE")
+            .query_async::<()>(&mut raw)
+            .await
+            .unwrap();
+    }
     drop(raw);
     drop(storage);
     server.restart().await;
@@ -228,7 +370,7 @@ async fn records_survive_redis_restart_and_have_no_expiry() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn leases_exclude_other_clients_and_release_is_acknowledged() {
     let server = Server::start().await;
     let first = server.storage("locks").await;
@@ -258,7 +400,7 @@ async fn leases_exclude_other_clients_and_release_is_acknowledged() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn heartbeat_extends_lease_without_shortening_explicit_extension() {
     let server = Server::start().await;
     let first = server.storage("heartbeat").await;
@@ -283,7 +425,7 @@ async fn heartbeat_extends_lease_without_shortening_explicit_extension() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn old_holder_cannot_renew_or_delete_a_replacement() {
     let server = Server::start().await;
     let storage = server.storage("replacement").await;
@@ -319,8 +461,27 @@ async fn old_holder_cannot_renew_or_delete_a_replacement() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn scoped_shutdown_cleanup_does_not_confuse_successive_or_cross_backend_locks() {
+    // Shutdown drains the process-wide lock registry, including the leases
+    // used by concurrent issuance and cleanup tests. Give it its own process.
+    const CHILD: &str = "CERTMAGIC_REDIS_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "scoped_shutdown_cleanup_does_not_confuse_successive_or_cross_backend_locks",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated shutdown test failed: {output:?}"
+        );
+        return;
+    }
     let server = Server::start().await;
     let first = server.storage("scoped-one").await;
     let other = server.storage("scoped-two").await;
@@ -354,7 +515,7 @@ async fn scoped_shutdown_cleanup_does_not_confuse_successive_or_cross_backend_lo
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn cancelled_wait_and_ambiguous_acquisition_do_not_start_a_heartbeat() {
     let server = Server::start().await;
     let storage = server.storage("cancel").await;
@@ -385,7 +546,7 @@ async fn cancelled_wait_and_ambiguous_acquisition_do_not_start_a_heartbeat() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn process_runtime_loss_falls_back_to_lease_expiry() {
     let server = Server::start().await;
     let url = server.url();
@@ -427,11 +588,13 @@ async fn process_runtime_loss_falls_back_to_lease_expiry() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn connection_and_debug_errors_do_not_expose_credentials() {
     let server = Server::start().await;
     let storage = server.storage("redacted").await;
     assert!(!format!("{storage:?}").contains("redis://"));
+    // An unprotected endpoint may accept an unsolicited AUTH command.
+    server.require_password("different-test-password").await;
     let url = server
         .url()
         .replace("redis://", "redis://:private-test-password@");
@@ -450,7 +613,7 @@ async fn connection_and_debug_errors_do_not_expose_credentials() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn lease_health_fails_closed_after_connection_loss() {
     let mut server = Server::start().await;
     let storage = server.storage("disconnect").await;
@@ -458,8 +621,7 @@ async fn lease_health_fails_closed_after_connection_loss() {
         .lock(&CancellationToken::new(), "name")
         .await
         .unwrap();
-    server.child.kill().unwrap();
-    server.child.wait().unwrap();
+    server.kill();
     tokio::time::timeout(Duration::from_secs(2), async {
         while guard.is_valid() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -477,17 +639,11 @@ async fn lease_health_fails_closed_after_connection_loss() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn password_authentication_and_certificate_resource_adapter_roundtrip() {
     use certmagic::cert_store::{CertStore, KeyValueCertStore};
     let server = Server::start().await;
-    redis::cmd("CONFIG")
-        .arg("SET")
-        .arg("requirepass")
-        .arg("private-test-password")
-        .query_async::<()>(&mut server.raw().await)
-        .await
-        .unwrap();
+    server.require_password("private-test-password").await;
     let url = server
         .url()
         .replace("redis://", "redis://:private-test-password@");
@@ -604,7 +760,7 @@ impl certmagic::Issuer for LeaseBreakingIssuer {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn issuance_and_renewal_do_not_publish_after_detected_lease_loss() {
     use std::sync::atomic::Ordering;
     let server = Server::start().await;
@@ -672,7 +828,7 @@ async fn issuance_and_renewal_do_not_publish_after_detected_lease_loss() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn pending_renewal_cannot_restore_ownership_after_release_starts() {
     let server = Server::start().await;
     let mut config = options("release-renew");
@@ -712,7 +868,7 @@ async fn pending_renewal_cannot_restore_ownership_after_release_starts() {
 
 #[cfg(feature = "local-cache")]
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn redis_cache_uses_the_same_identity_for_path_aliases() {
     let server = Server::start().await;
     let local = certmagic::localcache::LocalCache::new(server.storage("cache-alias").await);
@@ -724,7 +880,7 @@ async fn redis_cache_uses_the_same_identity_for_path_aliases() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn failed_release_keeps_ownership_available_for_explicit_retry() {
     let server = Server::start().await;
     let mut config = options("retry-release");
@@ -778,7 +934,7 @@ async fn failed_release_keeps_ownership_available_for_explicit_retry() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn exact_move_preserves_children() {
     let server = Server::start().await;
     let storage = server.storage("exact-move").await;
@@ -808,7 +964,7 @@ async fn exact_move_preserves_children() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn private_key_move_to_its_alias_is_non_destructive() {
     use certmagic::cert_store::{CertStore, KeyValueCertStore};
     let server = Server::start().await;
@@ -824,7 +980,7 @@ async fn private_key_move_to_its_alias_is_non_destructive() {
 }
 
 #[tokio::test]
-#[ignore = "requires local redis-server; starts an isolated instance"]
+#[ignore = "starts an isolated Redis-compatible service"]
 async fn certificate_presence_rejects_prefix_only_records() {
     use certmagic::cert_store::{CertStore, KeyValueCertStore};
     let server = Server::start().await;
@@ -843,4 +999,14 @@ async fn certificate_presence_rejects_prefix_only_records() {
         "prefixes are not certificate component values"
     );
     assert!(store.load("issuer", "prefix.test").await.unwrap().is_none());
+}
+
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
+#[tokio::test]
+#[ignore = "requires a local Redis-compatible server"]
+async fn concurrent_cleanup_preserves_replacements() {
+    let server = Server::start().await;
+    cleanup::run(server.storage("cleanup").await).await;
 }
