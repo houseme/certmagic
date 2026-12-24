@@ -12,7 +12,7 @@ use certmagic::cert_store::remote::ImmutableBlobStore;
 use certmagic::cert_store::s3::{S3BlobStore, S3BlobStoreOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn client(endpoint: &str) -> Client {
+fn client(endpoint: &str, retries: RetryConfig) -> Client {
     Client::from_conf(
         Config::builder()
             .behavior_version(BehaviorVersion::latest())
@@ -27,7 +27,7 @@ fn client(endpoint: &str) -> Client {
                 None,
                 "fixture",
             ))
-            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .retry_config(retries)
             .build(),
     )
 }
@@ -77,7 +77,8 @@ async fn server_with_timeout(
         String::from_utf8(headers).unwrap()
     });
     let backend = S3BlobStore::new(
-        client(&endpoint),
+        // The protocol fixture serves exactly one request per assertion.
+        client(&endpoint, RetryConfig::disabled()),
         S3BlobStoreOptions {
             bucket: "fixture-bucket".into(),
             max_blob_size: 64,
@@ -215,7 +216,13 @@ async fn malformed_responses_and_local_options_fail_closed_without_diagnostics()
         operation_timeout: Duration::MAX,
         ..Default::default()
     };
-    assert!(S3BlobStore::new(client("http://127.0.0.1:1"), options).is_err());
+    assert!(
+        S3BlobStore::new(
+            client("http://127.0.0.1:1", RetryConfig::disabled()),
+            options
+        )
+        .is_err()
+    );
 }
 
 #[cfg(feature = "file-storage")]
@@ -256,7 +263,7 @@ mod docker {
             // Own the cleanup handle before creating the container.
             let mut fixture = Self {
                 name,
-                client: client("http://127.0.0.1:1"),
+                client: client("http://127.0.0.1:1", RetryConfig::disabled()),
             };
             let image = std::env::var("CERTMAGIC_S3_IMAGE")
                 .unwrap_or_else(|_| "certmagic-minio-test:07c3a429".into());
@@ -279,7 +286,10 @@ mod docker {
             ]);
             let address = docker(&["port", &fixture.name, "9000/tcp"]);
             assert!(address.starts_with("127.0.0.1:"));
-            fixture.client = client(&format!("http://{address}"));
+            // MinIO can close a pooled connection after a conditional PUT
+            // returns 412. Let the SDK retry transient transport failures on
+            // the following GET within the adapter's operation timeout.
+            fixture.client = client(&format!("http://{address}"), RetryConfig::standard());
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     if fixture.client.list_buckets().send().await.is_ok() {
