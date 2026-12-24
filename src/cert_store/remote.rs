@@ -448,7 +448,9 @@ impl<B: ImmutableBlobStore> CertStore for RemoteCertStore<B> {
     async fn remove_with_lock(&self, issuer: &str, domain: &str, guard: &LockGuard) -> Result<()> {
         self.validate_write_guard(guard)?;
         let key = resource_key(&self.prefix, issuer, domain)?;
-        for path in &key.paths {
+        // Retire the private-key reference first. Until the final delete,
+        // retain the identity reference used to verify interrupted migration.
+        for path in [&key.paths[1], &key.paths[2], &key.paths[0]] {
             self.coordinator.delete_with_lock(path, guard).await?;
         }
         Ok(())
@@ -459,10 +461,15 @@ impl<B: ImmutableBlobStore> CertStore for RemoteCertStore<B> {
         domain: &str,
     ) -> Result<Option<CertificateResource>> {
         let key = resource_key(&self.prefix, issuer, domain)?;
-        let bytes = match self.coordinator.load(&key.paths[0]).await {
-            Ok(bytes) => bytes,
-            Err(Error::Storage(StorageError::NotFound(_))) => return Ok(None),
-            Err(error) => return Err(error),
+        // Like reference(), bypass any node-local read-through cache.
+        let [certificate]: [Option<Vec<u8>>; 1] = self
+            .coordinator
+            .load_many(&[&key.paths[0]])
+            .await?
+            .try_into()
+            .map_err(|_| failure("invalid remote recovery snapshot"))?;
+        let Some(bytes) = certificate else {
+            return Ok(None);
         };
         let reference = self.parse_reference(&bytes)?;
         if reference.resource != key.identity {

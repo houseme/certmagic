@@ -158,6 +158,20 @@ fn active_resource(
     Ok(Some(resource))
 }
 
+// Always read both parts from the authoritative backend, including through
+// LocalCache. Independent hits can belong to different generations.
+async fn generation(
+    storage: &dyn Storage,
+    snapshot: &str,
+    active: &str,
+) -> Result<[Option<Vec<u8>>; 2]> {
+    storage
+        .load_many(&[snapshot, active])
+        .await?
+        .try_into()
+        .map_err(|_| failure())
+}
+
 pub(crate) async fn load(
     storage: &dyn Storage,
     issuer: &str,
@@ -165,16 +179,14 @@ pub(crate) async fn load(
     recovery: bool,
 ) -> Result<Option<CertificateResource>> {
     let (snapshot_key, active_key) = paths(issuer, domain);
-    let values = storage.load_many(&[&snapshot_key, &active_key]).await?;
-    let [snapshot, active]: [Option<Vec<u8>>; 2] = values.try_into().map_err(|_| failure())?;
+    let [snapshot, active] = generation(storage, &snapshot_key, &active_key).await?;
     if let Some(bytes) = snapshot {
         return active_resource(&bytes, active.as_deref(), issuer, domain, recovery);
     }
     let previous = legacy(storage, issuer, domain).await;
     // A first upgraded writer publishes a complete rollback generation before
     // editing mirrors. Prefer it if the layout changed during the legacy read.
-    let values = storage.load_many(&[&snapshot_key, &active_key]).await?;
-    let [snapshot, active]: [Option<Vec<u8>>; 2] = values.try_into().map_err(|_| failure())?;
+    let [snapshot, active] = generation(storage, &snapshot_key, &active_key).await?;
     match snapshot {
         Some(bytes) => active_resource(&bytes, active.as_deref(), issuer, domain, recovery),
         None => previous,
@@ -207,6 +219,7 @@ pub(crate) async fn save(
     let guard = caller.unwrap_or(&own);
     storage.validate_write_guard(guard)?;
     let (snapshot, active) = paths(issuer, domain);
+    let mirrors = legacy_paths(issuer, domain);
     // Establish a complete rollback generation before touching legacy mirrors.
     match storage.load(&snapshot).await {
         Err(Error::Storage(StorageError::NotFound(_))) => {
@@ -220,6 +233,16 @@ pub(crate) async fn save(
                     guard,
                 )
                 .await?;
+            } else if legacy_supported(&mirrors) {
+                // First publication has no previous generation. Record absence
+                // before any mirror becomes visible, so a cancelled write is
+                // distinguishable from an incomplete pre-upgrade resource.
+                write(
+                    storage,
+                    &[(&snapshot, encode(issuer, domain, resource, true)?)],
+                    guard,
+                )
+                .await?;
             }
         }
         Ok(bytes) => {
@@ -227,14 +250,13 @@ pub(crate) async fn save(
         }
         Err(error) => return Err(error),
     }
-    let legacy = legacy_paths(issuer, domain);
     let mut items = vec![(active.as_str(), resource.private_key_pem.clone())];
-    if legacy_supported(&legacy) {
+    if legacy_supported(&mirrors) {
         items.extend([
-            (&*legacy[0], resource.certificate_pem.clone()),
-            (&*legacy[1], resource.private_key_pem.clone()),
+            (&*mirrors[0], resource.certificate_pem.clone()),
+            (&*mirrors[1], resource.private_key_pem.clone()),
             (
-                &*legacy[2],
+                &*mirrors[2],
                 serde_json::to_vec(resource).map_err(|_| failure())?,
             ),
         ]);
@@ -264,20 +286,52 @@ pub(crate) async fn move_key(
     let guard = caller.unwrap_or(&own);
     storage.validate_write_guard(guard)?;
     let (snapshot, active) = paths(issuer, domain);
-    let resource = load(storage, issuer, domain, false)
-        .await?
-        .ok_or_else(|| Error::Storage(StorageError::NotFound(domain.into())))?;
-    // Migrate before retirement so a partial legacy deletion cannot revive it.
-    write(
-        storage,
-        &[
-            (&active, resource.private_key_pem.clone()),
-            (&snapshot, encode(issuer, domain, &resource, false)?),
-        ],
-        guard,
-    )
-    .await?;
-    storage.move_with_lock(&active, destination, guard).await?;
+    if target == storage.canonical_key(&active)? {
+        return Err(Error::Storage(StorageError::InvalidKey(destination.into())));
+    }
+    let missing = || Error::Storage(StorageError::NotFound(domain.into()));
+    let [record, active_key] = generation(storage, &snapshot, &active).await?;
+    let needs_move = match record {
+        Some(bytes) => {
+            let record = decode(&bytes, issuer, domain)?;
+            if record.deleted {
+                return Err(missing());
+            }
+            let expected = record.resource()?.private_key_pem;
+            match active_key {
+                Some(key) if key == expected => true,
+                // A lost move acknowledgement leaves only mirror cleanup.
+                // Verify the archive without ever restoring the active key.
+                None => {
+                    let archive = storage.load_many(&[destination]).await?;
+                    if !matches!(archive.as_slice(), [Some(key)] if key == &expected) {
+                        return Err(Error::Storage(StorageError::Conflict(
+                            "private-key archive differs".into(),
+                        )));
+                    }
+                    false
+                }
+                Some(_) => return Err(failure()),
+            }
+        }
+        None => {
+            let resource = legacy(storage, issuer, domain).await?.ok_or_else(missing)?;
+            // Migrate before retirement so a partial legacy deletion cannot revive it.
+            write(
+                storage,
+                &[
+                    (&active, resource.private_key_pem.clone()),
+                    (&snapshot, encode(issuer, domain, &resource, false)?),
+                ],
+                guard,
+            )
+            .await?;
+            true
+        }
+    };
+    if needs_move {
+        storage.move_with_lock(&active, destination, guard).await?;
+    }
     if legacy_supported(&keys) {
         storage.delete_with_lock(&keys[1], guard).await?;
     }
@@ -328,8 +382,7 @@ pub(crate) async fn remove(
 
 pub(crate) async fn has(storage: &dyn Storage, issuer: &str, domain: &str) -> Result<bool> {
     let (snapshot, active) = paths(issuer, domain);
-    let values = storage.load_many(&[&snapshot, &active]).await?;
-    let [snapshot, active]: [Option<Vec<u8>>; 2] = values.try_into().map_err(|_| failure())?;
+    let [snapshot, active] = generation(storage, &snapshot, &active).await?;
     if let Some(bytes) = snapshot {
         return active_resource(&bytes, active.as_deref(), issuer, domain, false)
             .map(|resource| resource.is_some());
@@ -367,7 +420,7 @@ pub(crate) async fn clean(storage: &dyn Storage, grace: std::time::Duration) -> 
         .filter(|key| key.ends_with("/snapshot.json"))
     {
         let bytes = storage.load(&key).await?;
-        let record: Snapshot = match serde_json::from_slice(&bytes) {
+        let mut record: Snapshot = match serde_json::from_slice(&bytes) {
             Ok(record) => record,
             Err(_) => continue,
         };
@@ -380,21 +433,19 @@ pub(crate) async fn clean(storage: &dyn Storage, grace: std::time::Duration) -> 
             .is_some_and(|expiry| expiry < time::OffsetDateTime::now_utc())
         {
             let own = lock(storage, &record.issuer, &record.domain).await?;
-            let mut current = decode(&storage.load(&key).await?, &record.issuer, &record.domain)?;
-            if !current
-                .expires
-                .and_then(|expiry| expiry.checked_add(grace))
-                .is_some_and(|expiry| expiry < time::OffsetDateTime::now_utc())
-            {
+            // A LocalCache hit may predate another node's renewal. The
+            // grouped read always reaches the authoritative backend.
+            let observed = storage.load_many(&[&key]).await?;
+            if !matches!(observed.as_slice(), [Some(current)] if current == &bytes) {
                 continue;
             }
-            current.deleted = true;
-            current.certificate.clear();
-            current.private_key.clear();
-            current.resource = CertificateResource::default();
+            record.deleted = true;
+            record.certificate.clear();
+            record.private_key.clear();
+            record.resource = CertificateResource::default();
             write(
                 storage,
-                &[(&key, serde_json::to_vec(&current).map_err(|_| failure())?)],
+                &[(&key, serde_json::to_vec(&record).map_err(|_| failure())?)],
                 &own,
             )
             .await?;

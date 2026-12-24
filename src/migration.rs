@@ -169,14 +169,33 @@ impl Config {
             if digest(&verified)? != receipt.digest {
                 return Err(conflict());
             }
-            match self.cert_store().load(source, &domain).await {
+            let mut certificate = crate::certificate::make_certificate(
+                &verified.certificate_pem,
+                &verified.private_key_pem,
+            )?;
+            let current = self.cert_store().load(source, &domain).await;
+            // A completed migration may be replayed after a later issuer
+            // selection. Never republish that selection or retire a recreated
+            // source, even if it happens to contain identical credentials.
+            if receipt.complete {
+                if current?.is_some() {
+                    return Err(conflict());
+                }
+                migrated += 1;
+                continue;
+            }
+            match current {
                 Ok(Some(current)) if digest(&current)? != receipt.digest => return Err(conflict()),
                 Ok(_) => {}
                 Err(error) => {
                     if let Some(public) =
                         self.cert_store().load_for_recovery(source, &domain).await?
                     {
-                        if public.certificate_pem != verified.certificate_pem {
+                        if !public.private_key_pem.is_empty()
+                            || public.certificate_pem != verified.certificate_pem
+                            || public.sans != verified.sans
+                            || public.issuer_data != verified.issuer_data
+                        {
                             return Err(conflict());
                         }
                     } else {
@@ -184,10 +203,6 @@ impl Config {
                     }
                 }
             }
-            let mut certificate = crate::certificate::make_certificate(
-                &verified.certificate_pem,
-                &verified.private_key_pem,
-            )?;
             certificate.issuer_key = source.into();
             crate::ari::migrate(&storage, &certificate, destination, &guard).await?;
             let selection = format!(
