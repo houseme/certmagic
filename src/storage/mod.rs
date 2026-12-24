@@ -567,7 +567,7 @@ pub async fn clean_storage(
     storage: &Arc<dyn Storage>,
     opts: &CleanStorageOptions,
 ) -> Result<()> {
-    let _guard = crate::storage::acquire_lock(ct, storage, "storage_clean").await?;
+    let guard = crate::storage::acquire_lock(ct, storage, "storage_clean").await?;
 
     if !opts.interval.is_zero()
         && let Ok(true) = storage.exists(LAST_CLEAN_KEY).await
@@ -593,7 +593,7 @@ pub async fn clean_storage(
         clean_revocations(storage, opts.expired_cert_grace_period).await?;
     }
     if opts.ocsp_staples {
-        delete_old_ocsp_staples(storage).await;
+        delete_old_ocsp_staples(storage, &guard).await?;
     }
 
     let record = serde_json::json!({
@@ -601,7 +601,7 @@ pub async fn clean_storage(
         "instance_id": opts.instance_id,
     });
     storage
-        .store(LAST_CLEAN_KEY, record.to_string().as_bytes())
+        .store_tx_with_lock(&[(LAST_CLEAN_KEY, record.to_string().into_bytes())], &guard)
         .await?;
     Ok(())
 }
@@ -674,30 +674,34 @@ async fn delete_expired_certs(storage: &Arc<dyn Storage>, grace_period: Duration
     }
 }
 
-async fn delete_old_ocsp_staples(storage: &Arc<dyn Storage>) {
-    let Ok(staples) = storage.list(OCSP_PREFIX, false).await else {
-        return;
+async fn delete_old_ocsp_staples(storage: &Arc<dyn Storage>, guard: &LockGuard) -> Result<()> {
+    let staples = match storage.list(OCSP_PREFIX, false).await {
+        Ok(keys) => keys,
+        Err(Error::Storage(StorageError::NotFound(_))) => return Ok(()),
+        Err(error) => return Err(error),
     };
-    for staple in staples {
-        match storage.load(&staple).await {
-            Ok(der) => {
-                // Remove staples whose NextUpdate has passed (or that are unparsable).
-                match crate::ocsp::next_update_from_response(&der) {
-                    Some(next_update) => {
-                        if OffsetDateTime::now_utc() > next_update {
-                            let _ = storage.delete(&staple).await;
-                        }
-                    }
-                    None => {
-                        let _ = storage.delete(&staple).await;
-                    }
-                }
-            }
-            Err(_) => {
-                let _ = storage.delete(&staple).await;
-            }
+    // Deleting a prefix is recursive. A backend may list both a terminal
+    // value and descendants at the same path.
+    let prefixes: std::collections::HashSet<_> = staples
+        .iter()
+        .filter_map(|key| key.strip_suffix('/'))
+        .collect();
+    for staple in &staples {
+        if staple.ends_with('/') || prefixes.contains(staple.as_str()) {
+            continue;
+        }
+        let der = match storage.load(staple).await {
+            Ok(der) => der,
+            Err(Error::Storage(StorageError::NotFound(_))) => continue,
+            Err(error) => return Err(error),
+        };
+        if crate::ocsp::next_update_from_response(&der)
+            .is_none_or(|next| OffsetDateTime::now_utc() > next)
+        {
+            storage.delete_with_lock(staple, guard).await?;
         }
     }
+    Ok(())
 }
 
 /// Extract the leaf NotAfter from a PEM certificate bundle.
@@ -815,6 +819,55 @@ mod tests {
                 is_terminal: true,
             })
         }
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[tokio::test]
+    async fn ocsp_cleanup_does_not_mark_an_unreadable_directory_as_clean() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = FileStorage::new(directory.path());
+        storage
+            .store(OCSP_PREFIX, b"not a directory")
+            .await
+            .unwrap();
+        let result = clean_storage(
+            &CancellationToken::new(),
+            &storage,
+            &CleanStorageOptions {
+                ocsp_staples: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!storage.exists(LAST_CLEAN_KEY).await.unwrap());
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[tokio::test]
+    async fn ocsp_cleanup_preserves_subdirectories_and_removes_invalid_staples() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = FileStorage::new(directory.path());
+        storage
+            .store("ocsp/nested/other", b"retained")
+            .await
+            .unwrap();
+        storage.store("ocsp/invalid", b"invalid").await.unwrap();
+        clean_storage(
+            &CancellationToken::new(),
+            &storage,
+            &CleanStorageOptions {
+                ocsp_staples: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            storage.load("ocsp/nested/other").await.unwrap(),
+            b"retained"
+        );
+        assert!(!storage.exists("ocsp/invalid").await.unwrap());
     }
 
     #[test]
