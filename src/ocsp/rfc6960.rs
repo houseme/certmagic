@@ -11,8 +11,9 @@ use crate::error::{Error, OcspError, Result};
 const OID_HASH_SHA1: &str = "1.3.14.3.2.26";
 const OID_HASH_SHA256: &str = "2.16.840.1.101.3.4.2.1";
 const OID_EXT_KEY_USAGE: &str = "2.5.29.37";
-pub(super) const OCSP_RESPONSE_OID_BYTES: [u8; 8] =
-    [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+// RFC 6960 §4.2.1. The BasicOCSPResponse OID appends 1 to id-ad-ocsp.
+pub(super) const OCSP_RESPONSE_OID_BYTES: [u8; 9] =
+    [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
 const OCSP_SIGNING_EKU_BYTES: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09];
 
 /// Inputs to the OCSP CertID (RFC 6960 §4.1.1): hashes over the ISSUING
@@ -135,7 +136,10 @@ pub fn parse_response(
         .next()
         .ok_or_else(|| Error::Ocsp(OcspError::Malformed("empty responseBytes".into())))?;
     let rb_inner = rb_seq.children();
-    if rb_inner.len() < 2 || rb_inner[0].content != OCSP_RESPONSE_OID_BYTES {
+    if rb_inner.len() < 2
+        || rb_inner[0].tag != asn1::tags::OID
+        || rb_inner[0].content != OCSP_RESPONSE_OID_BYTES
+    {
         return Err(Error::Ocsp(OcspError::Malformed(
             "unexpected responseType".into(),
         )));
@@ -488,7 +492,7 @@ mod tests {
             &sig_bitstring,
         ]);
 
-        let response_oid = tlv(asn1::tags::OID, &OCSP_RESPONSE_OID_BYTES);
+        let response_oid = asn1::oid_from_dotted("1.3.6.1.5.5.7.48.1.1");
         let response_bytes = seq(&[&response_oid, &octet_string(&basic)]);
         let status = enumerated(0);
         seq(&[&status, &context_explicit(0, &response_bytes)])
@@ -639,7 +643,7 @@ mod tests {
                 &tlv(asn1::tags::BIT_STRING, &[0]),
             ]);
             let bytes = seq(&[
-                &tlv(asn1::tags::OID, &OCSP_RESPONSE_OID_BYTES),
+                &asn1::oid_from_dotted("1.3.6.1.5.5.7.48.1.1"),
                 &octet_string(&basic),
             ]);
             seq(&[&enumerated(0), &context_explicit(0, &bytes)])
@@ -699,6 +703,10 @@ mod tests {
         assert_eq!(resp.status, OcspCertStatus::Good);
         assert_eq!(resp.this_update, this_update);
         assert_eq!(resp.next_update, Some(next_update));
+        assert_eq!(
+            super::super::next_update_from_response(&der),
+            Some(next_update)
+        );
         // Fresh at the midpoint minus one hour.
         assert!(super::super::is_fresh(
             this_update,

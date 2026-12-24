@@ -107,14 +107,21 @@ fn lenient_single_response(der: &[u8]) -> Option<Vec<asn1::Tlv<'_>>> {
         .find(|t| t.is_context() && t.number() == 0)?;
     let rb_seq = rb.children().into_iter().next()?;
     let rb_inner = rb_seq.children();
-    if rb_inner.len() < 2 || rb_inner[0].content != OCSP_RESPONSE_OID_BYTES {
+    if rb_inner.len() < 2
+        || rb_inner[0].tag != asn1::tags::OID
+        || rb_inner[0].content != OCSP_RESPONSE_OID_BYTES
+    {
         return None;
     }
     let basic = rb_inner[1].children().into_iter().next()?;
     let b = basic.children();
     let rd = b.first()?.children();
-    // responderID, producedAt, responses (no version in practice)
-    rd.get(2)?
+    // ResponseData may start with an explicit version before responderID.
+    let version = usize::from(
+        rd.first()
+            .is_some_and(|field| field.is_context() && field.number() == 0),
+    );
+    rd.get(version + 2)?
         .children()
         .into_iter()
         .next()

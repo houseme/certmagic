@@ -212,9 +212,15 @@ pub fn generalized_time(dt: time::OffsetDateTime) -> Vec<u8> {
 #[must_use]
 pub fn parse_generalized_time(content: &[u8]) -> Option<time::OffsetDateTime> {
     let s = std::str::from_utf8(content).ok()?;
-    let s = s.trim_end_matches('Z');
-    if s.len() < 14 {
+    let s = s.strip_suffix('Z')?;
+    if !s.is_ascii() || s.len() < 14 || !s.as_bytes()[..14].iter().all(u8::is_ascii_digit) {
         return None;
+    }
+    if s.len() > 14 {
+        let fraction = s[14..].strip_prefix('.')?;
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
     }
     let year: i32 = s[0..4].parse().ok()?;
     let month: u8 = s[4..6].parse().ok()?;
@@ -332,5 +338,9 @@ mod tests {
         let enc = generalized_time(dt);
         let back = parse_generalized_time(&enc[2..]).unwrap();
         assert_eq!(back.unix_timestamp(), dt.unix_timestamp());
+        assert!(parse_generalized_time("202例0101000000Z".as_bytes()).is_none());
+        assert!(parse_generalized_time(b"20260101000000").is_none());
+        assert!(parse_generalized_time(b"20260101000000.Z").is_none());
+        assert!(parse_generalized_time(b"20260101000000.012Z").is_some());
     }
 }
