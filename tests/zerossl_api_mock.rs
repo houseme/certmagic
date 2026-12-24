@@ -22,6 +22,10 @@ const CA_BUNDLE: &str = "-----BEGIN CERTIFICATE-----\nMOCK-CA\n-----END CERTIFIC
 enum MockMode {
     Lifecycle,
     CreateError,
+    Revoke {
+        reply: &'static str,
+        reason: &'static str,
+    },
 }
 
 struct MockServer {
@@ -37,7 +41,7 @@ impl MockServer {
         let address = listener.local_addr().expect("read mock server address");
         let expected_requests = match mode {
             MockMode::Lifecycle => 6,
-            MockMode::CreateError => 1,
+            MockMode::CreateError | MockMode::Revoke { .. } => 1,
         };
         let requests = tokio::spawn(async move {
             let mut paths = Vec::with_capacity(expected_requests);
@@ -45,6 +49,9 @@ impl MockServer {
             for _ in 0..expected_requests {
                 let (mut stream, _) = listener.accept().await.expect("accept mock request");
                 let (method, target, body) = read_request(&mut stream).await;
+                if let MockMode::Revoke { reason, .. } = mode {
+                    assert_eq!(body, format!("reason={reason}"));
+                }
                 if target.starts_with("/certificates/mock-cert-1/challenges") {
                     assert!(
                         url::form_urlencoded::parse(body.as_bytes())
@@ -122,6 +129,11 @@ async fn read_request(stream: &mut TcpStream) -> (String, String, String) {
 fn response_for(mode: MockMode, method: &str, target: &str, poll_count: &mut usize) -> String {
     let path = target.split('?').next().unwrap_or(target);
     let (status, body) = match mode {
+        MockMode::Revoke { reply, .. }
+            if method == "POST" && path == "/certificates/mock-cert-1/revoke" =>
+        {
+            ("200 OK", reply.to_owned())
+        }
         MockMode::CreateError if method == "POST" && path == "/certificates" => (
             "400 Bad Request",
             r#"{"error":{"code":"invalid_csr"}}"#.to_owned(),
@@ -147,9 +159,7 @@ fn response_for(mode: MockMode, method: &str, target: &str, poll_count: &mut usi
                 })
                 .to_string(),
             ),
-            ("POST", "/certificates/mock-cert-1/revoke") => {
-                ("200 OK", r#"{"success":true}"#.into())
-            }
+            ("POST", "/certificates/mock-cert-1/revoke") => ("200 OK", r#"{"success":1}"#.into()),
             _ => ("404 Not Found", r#"{"error":{"code":"not_found"}}"#.into()),
         },
         _ => ("404 Not Found", r#"{"error":{"code":"not_found"}}"#.into()),
@@ -158,6 +168,63 @@ fn response_for(mode: MockMode, method: &str, target: &str, poll_count: &mut usi
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+#[tokio::test]
+async fn revocation_requires_confirmation_and_uses_rest_reason_names() {
+    use RevocationReason::*;
+    let resource = CertificateResource {
+        issuer_data: Some(serde_json::json!({"certificate_id": "mock-cert-1"})),
+        ..Default::default()
+    };
+    let ct = CancellationToken::new();
+    for (reason, wire_name, reply, expected) in [
+        (Unspecified, "Unspecified", r#"{"success":true}"#, true),
+        (KeyCompromise, "keyCompromise", r#"{"success":1}"#, true),
+        (
+            AffiliationChanged,
+            "affiliationChanged",
+            r#"{"success":1}"#,
+            true,
+        ),
+        (Superseded, "Superseded", r#"{"success":1}"#, true),
+        (
+            CessationOfOperation,
+            "cessationOfOperation",
+            r#"{"success":1}"#,
+            true,
+        ),
+        (Unspecified, "Unspecified", "{}", false),
+        (Unspecified, "Unspecified", r#"{"success":0}"#, false),
+        (Unspecified, "Unspecified", r#"{"success":"1"}"#, false),
+        (
+            Unspecified,
+            "Unspecified",
+            r#"{"success":1,"error":{}}"#,
+            false,
+        ),
+    ] {
+        let mock = MockServer::start(MockMode::Revoke {
+            reply,
+            reason: wire_name,
+        })
+        .await;
+        let issuer = ZeroSslApiIssuer::new(API_KEY)
+            .with_api_base_url(&mock.base_url)
+            .unwrap();
+        let result = issuer.revoke(&ct, &resource, reason).await;
+        assert_access_key(&mock.finish().await);
+        assert_eq!(result.is_ok(), expected, "{reason:?} {reply}");
+    }
+    let issuer = ZeroSslApiIssuer::new(API_KEY)
+        .with_api_base_url("http://127.0.0.1:1")
+        .unwrap();
+    for reason in [CaCompromise, PrivilegeWithdrawn, AuthorityCompromise] {
+        assert!(matches!(
+            issuer.revoke(&ct, &resource, reason).await,
+            Err(certmagic::Error::Config(_))
+        ));
+    }
 }
 
 fn test_csr() -> Csr {

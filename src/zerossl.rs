@@ -321,6 +321,10 @@ pub fn zerossl_issuer_with_eab(key_id: String, hmac_key: String) -> AcmeIssuer {
 /// directory, while this type follows the REST API's email-validation flow.
 /// The certificate private key remains owned by `certmagic`; the issuer only
 /// receives the CSR and returns the issued chain plus an API certificate ID.
+///
+/// The REST endpoint supports unspecified, key compromise, affiliation change,
+/// superseded and cessation of operation. Other revocation reasons return a
+/// configuration error before sending the request.
 #[derive(Clone)]
 pub struct ZeroSslApiIssuer {
     api_key: String,
@@ -736,6 +740,22 @@ impl Issuer for ZeroSslApiIssuer {
         resource: &CertificateResource,
         reason: RevocationReason,
     ) -> Result<()> {
+        // ZeroSSL REST expects named reasons, unlike ACME's numeric codes.
+        // https://zerossl.com/documentation/api/revoke-certificate/
+        let reason = match reason {
+            RevocationReason::Unspecified => "Unspecified",
+            RevocationReason::KeyCompromise => "keyCompromise",
+            RevocationReason::AffiliationChanged => "affiliationChanged",
+            RevocationReason::Superseded => "Superseded",
+            RevocationReason::CessationOfOperation => "cessationOfOperation",
+            RevocationReason::CaCompromise
+            | RevocationReason::PrivilegeWithdrawn
+            | RevocationReason::AuthorityCompromise => {
+                return Err(Error::Config(crate::error::ConfigError::Invalid(
+                    "unsupported ZeroSSL REST revocation reason".into(),
+                )));
+            }
+        };
         let certificate_id = resource
             .issuer_data
             .as_ref()
@@ -751,10 +771,17 @@ impl Issuer for ZeroSslApiIssuer {
                 ct,
                 http_client()?
                     .post(self.endpoint(&format!("certificates/{certificate_id}/revoke")))
-                    .form(&[("reason", (reason as u8).to_string())]),
+                    .form(&[("reason", reason)]),
             )
             .await?;
-        self.response_json(response).await.map(|_| ())
+        // response_json checks the flag when present. Revocation also
+        // requires the flag, since a bare 2xx response proves no cleanup.
+        if self.response_json(response).await?.get("success").is_none() {
+            return Err(Error::Acme(AcmeError::Account(
+                "ZeroSSL REST revocation was not confirmed".into(),
+            )));
+        }
+        Ok(())
     }
 }
 
