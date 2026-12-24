@@ -70,7 +70,7 @@ use tokio_util::sync::CancellationToken;
 use crate::certificate::{Certificate, normalize_sni, normalized_name, subject_qualifies_for_cert};
 use crate::config::Config;
 use crate::error::{CertificateError, Error, Result};
-use crate::events::{EventKind, TlsGetCertificateData, emit};
+use crate::events::{EventKind, MaintenanceEvent, TlsGetCertificateData, emit};
 use crate::singleflight::{FlightOutcome, SingleFlight};
 
 /// Timeout for on-demand issuance during a handshake
@@ -150,8 +150,8 @@ impl Config {
                 match manager.get_certificate(ct, hello).await {
                     Ok(Some(cert)) => return Ok(cert),
                     Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(error = %err, "on-demand manager failed");
+                    Err(_) => {
+                        tracing::warn!("on-demand manager failed");
                     }
                 }
             }
@@ -220,7 +220,7 @@ impl Config {
                     ) {
                         return Err((*err).clone());
                     }
-                    tracing::debug!(domain = %resolved_name, error = %err, "dynamic load missed");
+                    tracing::debug!("dynamic load missed");
                 }
             }
             self.obtain_on_demand_certificate(ct, hello, &resolved_name)
@@ -456,10 +456,14 @@ impl Config {
                 self.reload_managed_certificate(ct, &name).await
             }
             .await;
+            if renewal.is_err() {
+                self.cert_cache
+                    .emit_maintenance(MaintenanceEvent::RenewalFailed);
+            }
             return match renewal {
                 Ok(fresh) => Ok(fresh),
-                Err(err) if !cert.expired_at(ctx_now()) => {
-                    tracing::warn!(error = %err, "handshake maintenance failed; serving certificate anyway");
+                Err(_) if !cert.expired_at(ctx_now()) => {
+                    tracing::warn!("handshake maintenance failed; serving certificate anyway");
                     Ok(cert.clone())
                 }
                 Err(err) => Err(err),
@@ -474,7 +478,7 @@ impl Config {
         if self.options.disable_ari {
             return;
         }
-        let Some(cert) = self.cert_cache.claim_ari_refresh(cert) else {
+        let Some((cert, retrying)) = self.cert_cache.claim_ari_refresh(cert) else {
             return;
         };
         let Some(issuer) = self
@@ -483,6 +487,8 @@ impl Config {
             .iter()
             .find(|issuer| issuer.issuer_key() == cert.issuer_key)
         else {
+            self.cert_cache
+                .emit_maintenance(MaintenanceEvent::AriDeferred);
             return;
         };
         let issuer = Arc::clone(issuer);
@@ -498,6 +504,10 @@ impl Config {
                 result = tokio::time::timeout(Duration::from_secs(30), issuer.get_renewal_info(&ct, &cert)) => result,
             };
             let candidate = result.ok().and_then(Result::ok);
+            let failed = candidate.is_none();
+            if failed {
+                cache.emit_maintenance(MaintenanceEvent::AriRefreshFailed);
+            }
             let saved = tokio::select! {
                 biased;
                 () = ct.cancelled() => return Ok(()),
@@ -505,22 +515,29 @@ impl Config {
             };
             let ari = match saved {
                 Ok(Ok(info)) => info,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "ARI history persistence failed");
-                    candidate
-                }
-                Err(_) => {
-                    tracing::warn!("ARI history persistence timed out");
+                Ok(Err(_)) | Err(_) => {
+                    cache.emit_maintenance(MaintenanceEvent::AriPersistenceFailed);
                     candidate
                 }
             };
             if let Some(ari) = ari {
+                let mut recovered = false;
                 cache.update_metadata(cert.hash(), |cached| {
                     if cached.issuer_key == cert.issuer_key && cached.ari_retry_at == claim {
+                        // A failed fetch can still recover a peer's persisted
+                        // window, but retaining our own old window is not recovery.
+                        recovered = if failed {
+                            cached.ari.as_ref().is_none_or(|old| old.window_seen != ari.window_seen)
+                        } else {
+                            retrying
+                        };
+                        cached.ari_retry_at = (failed && !recovered).then_some(ari.refresh_after);
                         cached.ari = Some(ari);
-                        cached.ari_retry_at = None;
                     }
                 });
+                if recovered {
+                    cache.emit_maintenance(MaintenanceEvent::AriRecovered);
+                }
             }
             Ok(())
         }));
@@ -530,6 +547,8 @@ impl Config {
                     cert.ari_retry_at = Some(ctx_now() + time::Duration::minutes(1));
                 }
             });
+            self.cert_cache
+                .emit_maintenance(MaintenanceEvent::AriDeferred);
         }
     }
 
@@ -636,26 +655,29 @@ impl Config {
         let name = name.to_owned();
         let ct = CancellationToken::new();
         let job = format!("config_{}/ondemand_{name}", self.job_namespace);
-        if let Err(error) = crate::runtime::global_job_manager().submit(&job, move || {
-            Box::pin(async move {
-                if this.options.on_demand.is_some() {
-                    let hello = ClientHelloInfo {
-                        server_name: Some(name),
-                        ..Default::default()
-                    };
-                    this.get_cert_during_handshake(&ct, &hello, true)
+        if crate::runtime::global_job_manager()
+            .submit(&job, move || {
+                Box::pin(async move {
+                    if this.options.on_demand.is_some() {
+                        let hello = ClientHelloInfo {
+                            server_name: Some(name),
+                            ..Default::default()
+                        };
+                        this.get_cert_during_handshake(&ct, &hello, true)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        let name = this.transform_subject(&ct, &name).await;
+                        crate::runtime::do_with_retry(&ct, |_| {
+                            this.manage_one_subject(&ct, &name, false)
+                        })
                         .await
-                        .map(|_| ())
-                } else {
-                    let name = this.transform_subject(&ct, &name).await;
-                    crate::runtime::do_with_retry(&ct, |_| {
-                        this.manage_one_subject(&ct, &name, false)
-                    })
-                    .await
-                }
+                    }
+                })
             })
-        }) {
-            tracing::warn!(%error, "background certificate admission failed");
+            .is_err()
+        {
+            tracing::warn!("background certificate admission failed");
         }
     }
 }

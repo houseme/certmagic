@@ -86,6 +86,8 @@ pub struct Cache {
     pub(crate) renew_jobs: crate::runtime::JobManager,
     pub(crate) ocsp_jobs: crate::runtime::JobManager,
     pub(crate) ari_jobs: crate::runtime::JobManager,
+    pub(crate) maintenance_events:
+        std::sync::OnceLock<tokio::sync::broadcast::Sender<crate::events::MaintenanceEvent>>,
     wakeup: Arc<Notify>,
     renewals: Mutex<HashMap<String, RenewalState>>,
     intervals: tokio::sync::watch::Sender<(Duration, Duration)>,
@@ -110,8 +112,12 @@ pub struct Cache {
 
 struct RenewalState {
     running: bool,
+    // Marked for the duration of one deadline scan under the renewals lock.
+    seen: bool,
     failures: u32,
-    failed_at: tokio::time::Instant,
+    // Initial admission request or last completed check. A rejected job
+    // retains this timestamp through each one-second deferral.
+    waiting_since: tokio::time::Instant,
     retry_at: tokio::time::Instant,
     permanent: bool,
 }
@@ -394,7 +400,7 @@ impl Cache {
         Arc::clone(&self.wakeup)
     }
     fn renewal_key(cert: &Certificate) -> String {
-        format!("{}/{}", cert.issuer_key, cert.leaf_hash())
+        [cert.issuer_key.as_str(), "/", cert.leaf_hash()].concat()
     }
 
     /// The timer and job admission must agree even when the issuer asks
@@ -420,29 +426,55 @@ impl Cache {
     /// Clone credentials only for admitted jobs. A deadline for one OCSP
     /// staple should not copy the keys of every certificate in the cache.
     pub(crate) fn claim_renewals(&self, periodic: bool) -> Vec<(Certificate, RenewalClaim)> {
-        self.read_entries()
+        let entries = self.read_entries();
+        let mut claims: Vec<_> = entries
             .certificates
             .values()
             .filter(|cert| cert.managed())
             .filter_map(|cert| {
                 self.claim_renewal(cert, periodic)
-                    .map(|claim| (cert.clone(), claim))
+                    .map(|claim| (cert, claim))
             })
-            .collect()
+            .collect();
+        // Repeated sweeps encounter the same HashMap order. Select the oldest
+        // waiting leaves in linear time before cloning any credentials.
+        let slots = self.renew_jobs.available_slots();
+        let deferred = claims.len().saturating_sub(slots);
+        if deferred > 0 && slots > 0 {
+            claims.select_nth_unstable_by_key(slots, |(_, claim)| claim.waiting_since);
+        }
+        let admitted = claims
+            .into_iter()
+            .take(slots)
+            .map(|(cert, claim)| (cert.clone(), claim))
+            .collect();
+        drop(entries);
+        for _ in 0..deferred {
+            self.emit_maintenance(crate::events::MaintenanceEvent::RenewalDeferred);
+        }
+        admitted
     }
 
     fn claim_renewal(&self, cert: &Certificate, periodic: bool) -> Option<RenewalClaim> {
-        let key = Self::renewal_key(cert);
-        let now = tokio::time::Instant::now();
         let mut renewals = self
             .renewals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if renewals.is_empty()
+            && !periodic
+            && !cert.quarantined
+            && cert.ari.is_none()
+            && cert.ari_retry_at.is_none()
+        {
+            return None;
+        }
+        let key = Self::renewal_key(cert);
+        let now = tokio::time::Instant::now();
         if let Some(state) = renewals.get_mut(&key) {
             if state.permanent {
                 state.retry_at = state
                     .retry_at
-                    .max(state.failed_at + self.effective_renew_interval());
+                    .max(state.waiting_since + self.effective_renew_interval());
             }
             if state.running || state.retry_at > now {
                 return None;
@@ -455,37 +487,23 @@ impl Cache {
                 return None;
             }
         }
-        renewals
-            .entry(key.clone())
-            .or_insert(RenewalState {
-                running: false,
-                failures: 0,
-                failed_at: now,
-                retry_at: now,
-                permanent: false,
-            })
-            .running = true;
+        let state = renewals.entry(key.clone()).or_insert(RenewalState {
+            running: false,
+            seen: false,
+            failures: 0,
+            waiting_since: now,
+            retry_at: now,
+            permanent: false,
+        });
+        state.running = true;
         Some(RenewalClaim {
             cache: self.self_ref.clone(),
             key,
+            waiting_since: state.waiting_since,
+            retrying: state.failures > 0,
             started: false,
             completed: false,
         })
-    }
-    pub(crate) fn defer_renewal(&self, key: String) {
-        let now = tokio::time::Instant::now();
-        self.renewals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_insert(RenewalState {
-                running: false,
-                failures: 0,
-                failed_at: now,
-                retry_at: now,
-                permanent: false,
-            })
-            .retry_at = now + Duration::from_secs(1);
     }
     #[cfg(feature = "ocsp")]
     pub(crate) fn due_ocsp(&self) -> Vec<Certificate> {
@@ -523,22 +541,20 @@ impl Cache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Prune stale per-leaf backoff in the same pass, without rescanning
         // every chain for every entry in the renewal table.
-        let mut stale: HashSet<_> = renewals.keys().cloned().collect();
         let interval = self.effective_renew_interval();
         for cert in entries.certificates.values().filter(|cert| cert.managed()) {
             let state = if renewals.is_empty() {
                 None
             } else {
-                let key = Self::renewal_key(cert);
-                stale.remove(&key);
-                renewals.get_mut(&key)
+                renewals.get_mut(&Self::renewal_key(cert))
             };
             let until = if let Some(state) = state {
+                state.seen = true;
                 if state.running {
                     continue;
                 }
                 if state.permanent {
-                    state.retry_at = state.retry_at.max(state.failed_at + interval);
+                    state.retry_at = state.retry_at.max(state.waiting_since + interval);
                 }
                 state.retry_at.saturating_duration_since(mono)
             } else if let Some(deadline) = Self::ari_deadline(cert, now, interval) {
@@ -548,9 +564,7 @@ impl Cache {
             };
             delay = Some(delay.map_or(until, |delay| delay.min(until)));
         }
-        for key in stale {
-            renewals.remove(&key);
-        }
+        renewals.retain(|_, state| std::mem::take(&mut state.seen));
         delay
     }
 
@@ -584,6 +598,7 @@ impl Cache {
             renew_jobs: crate::runtime::JobManager::with_limits(8, 64),
             ocsp_jobs: crate::runtime::JobManager::with_limits(8, 0),
             ari_jobs: crate::runtime::JobManager::with_limits(8, 64),
+            maintenance_events: std::sync::OnceLock::new(),
             wakeup: Arc::new(Notify::new()),
             renewals: Mutex::new(HashMap::new()),
             intervals,
@@ -911,7 +926,7 @@ impl Cache {
             ..
         } = &*entries;
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut collect = |candidate: &str| {
             if let Some(hashes) = index.get(candidate) {
                 for hash in hashes {
@@ -990,7 +1005,7 @@ impl Cache {
 
     /// Claim refresh under the cache lock so concurrent handshakes and sweeps
     /// share one admission decision without allocating a task per handshake.
-    pub(crate) fn claim_ari_refresh(&self, observed: &Certificate) -> Option<Certificate> {
+    pub(crate) fn claim_ari_refresh(&self, observed: &Certificate) -> Option<(Certificate, bool)> {
         let now = time::OffsetDateTime::now_utc();
         let mut entries = self.lock_entries();
         if entries.revoked_leaves.contains_key(observed.leaf_hash()) {
@@ -1007,8 +1022,9 @@ impl Cache {
         {
             return None;
         }
+        let retrying = cert.ari_retry_at.is_some();
         cert.ari_retry_at = Some(now + time::Duration::hours(6));
-        Some(cert.clone())
+        Some((cert.clone(), retrying))
     }
 
     /// Remove a certificate by its object (hash identity).
@@ -1240,6 +1256,8 @@ impl Cache {
 pub(crate) struct RenewalClaim {
     cache: std::sync::Weak<Cache>,
     pub(crate) key: String,
+    waiting_since: tokio::time::Instant,
+    pub(crate) retrying: bool,
     pub(crate) started: bool,
     completed: bool,
 }
@@ -1257,16 +1275,20 @@ impl RenewalClaim {
             return;
         };
         state.running = false;
-        if !attempted {
+        let now = tokio::time::Instant::now();
+        if !self.started && !attempted {
+            // Rejected submissions and cancelled queued jobs both drop their
+            // claim before execution. Retry them independently of the ticker.
+            state.retry_at = now + Duration::from_secs(1);
+        } else if !attempted {
             if state.failures == 0 {
                 renewals.remove(&self.key);
             } else {
-                state.retry_at = state
-                    .retry_at
-                    .max(tokio::time::Instant::now() + cache.effective_renew_interval());
+                state.waiting_since = now;
+                state.retry_at = state.retry_at.max(now + cache.effective_renew_interval());
             }
         } else {
-            state.failed_at = tokio::time::Instant::now();
+            state.waiting_since = now;
             state.failures = if error.is_some() {
                 state.failures.saturating_add(1)
             } else {
@@ -1278,7 +1300,7 @@ impl RenewalClaim {
             } else {
                 Duration::from_secs((60_u64 << state.failures.saturating_sub(1).min(3)).min(300))
             };
-            state.retry_at = state.failed_at + delay;
+            state.retry_at = now + delay;
         }
         drop(renewals);
         cache.wakeup.notify_one();
@@ -1287,10 +1309,10 @@ impl RenewalClaim {
 impl Drop for RenewalClaim {
     fn drop(&mut self) {
         if !self.completed {
-            self.finish(
-                Some(&Error::Internal("maintenance attempt interrupted".into())),
-                self.started,
-            );
+            let interrupted = self
+                .started
+                .then(|| Error::Internal("maintenance attempt interrupted".into()));
+            self.finish(interrupted.as_ref(), self.started);
         }
     }
 }
@@ -1337,6 +1359,189 @@ mod tests {
     use super::*;
     use rcgen::{CertificateParams, KeyPair};
 
+    #[cfg(all(feature = "file-storage", feature = "ocsp"))]
+    #[tokio::test(start_paused = true)]
+    async fn saturated_sweeps_retry_cancelled_and_deferred_leaves_before_fresh_checks() {
+        use crate::{Config, ConfigOptions, Csr, IssuedCertificate, Issuer, RenewalInfo};
+        use tokio::sync::{Semaphore, mpsc};
+
+        #[derive(Debug)]
+        struct PendingAri;
+        #[async_trait::async_trait]
+        impl Issuer for PendingAri {
+            fn issuer_key(&self) -> String {
+                "load-test".into()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            async fn issue(
+                &self,
+                _: &CancellationToken,
+                _: &Csr,
+                _: u32,
+            ) -> Result<IssuedCertificate> {
+                unreachable!("the leaves only need ARI refreshes")
+            }
+            async fn get_renewal_info(
+                &self,
+                _: &CancellationToken,
+                _: &Certificate,
+            ) -> Result<RenewalInfo> {
+                std::future::pending().await
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::new_without_maintenance(Default::default()).unwrap();
+        let config = Config::new(
+            Arc::clone(&cache),
+            ConfigOptions {
+                storage: Some(crate::storage::FileStorage::new(directory.path())),
+                issuers: vec![Arc::new(PendingAri)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut visits) = mpsc::unbounded_channel();
+        cache.set_options(CacheOptions {
+            get_config_for_cert: Some(Arc::new({
+                let gate = Arc::clone(&gate);
+                let config = Arc::downgrade(&config);
+                move |cert| {
+                    if !cert.managed() {
+                        // Hold one OCSP refresh open without using a network responder.
+                        return Box::pin(std::future::pending());
+                    }
+                    started.send(Cache::renewal_key(cert)).unwrap();
+                    let gate = Arc::clone(&gate);
+                    let config = config.upgrade().unwrap();
+                    Box::pin(async move {
+                        gate.acquire().await.unwrap().forget();
+                        Ok(config)
+                    })
+                }
+            })),
+            ..Default::default()
+        });
+
+        let mut ocsp = make_cert(&["ocsp.example.test"], &[]);
+        ocsp.info
+            .as_mut()
+            .unwrap()
+            .ocsp_servers
+            .push("http://ocsp.invalid".into());
+        cache.cache_certificate(ocsp.clone());
+        let mut keys = HashSet::new();
+        for n in 0..80 {
+            let mut cert = make_cert(&[&format!("leaf-{n}.example.test")], &[]);
+            cert.managed = true;
+            cert.issuer_key = PendingAri.issuer_key();
+            cert.ari_retry_at = (n != 0).then_some(time::OffsetDateTime::UNIX_EPOCH);
+            assert!(keys.insert(Cache::renewal_key(&cert)));
+            cache.cache_certificate(cert.clone());
+            // A second chain with the same leaf must not get another renewal.
+            if n == 0 {
+                cert.chain.push(ocsp.chain[0].clone());
+                cert.hash = crate::storage::chain_hash(&cert.chain);
+                cache.cache_certificate(cert);
+            }
+        }
+
+        let mut events = cache.subscribe_maintenance_events();
+        let mut refresh = Box::pin(cache.refresh_ocsp_staples());
+        assert!(futures::poll!(&mut refresh).is_pending());
+        cache.renew_managed_certificates().await;
+        assert_eq!(cache.renew_jobs.running_count(), 72);
+        for _ in 0..8 {
+            assert_eq!(
+                events.try_recv(),
+                Ok(crate::events::MaintenanceEvent::RenewalDeferred)
+            );
+        }
+        assert!(events.is_empty());
+        let mut seen = HashSet::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..8 {
+                assert!(seen.insert(visits.recv().await.unwrap()));
+            }
+        })
+        .await
+        .expect("all eight renewal workers must start");
+        // A retry deadline can arrive while every admission slot is occupied.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cache.renew_managed_certificates().await;
+        assert_eq!(cache.renew_jobs.running_count(), 72);
+        assert_eq!(events.len(), 8);
+        let queued = keys
+            .iter()
+            .find(|key| cache.renew_jobs.is_running(key) && !seen.contains(*key))
+            .unwrap();
+        cache.renew_jobs.cancel(queued).await;
+        let deferred: Vec<_> = keys
+            .iter()
+            .filter(|key| !cache.renew_jobs.is_running(key))
+            .collect();
+        assert_eq!(deferred.len(), 9);
+        cache.set_options(CacheOptions {
+            renew_check_interval: Some(Duration::from_secs(3600)),
+            ..cache.options()
+        });
+        cache.renew_managed_certificates().await;
+        assert_eq!(
+            cache.renew_jobs.running_count(),
+            71,
+            "unstarted work must back off"
+        );
+
+        let drain = async |count| {
+            gate.add_permits(count);
+            for key in &keys {
+                cache.renew_jobs.wait(key).await;
+            }
+        };
+        drain(71).await;
+        while let Ok(key) = visits.try_recv() {
+            assert!(seen.insert(key), "duplicate first sweep");
+        }
+        assert_eq!(seen.len(), 71);
+        assert_eq!(cache.ari_jobs.running_count(), 71);
+        assert_eq!(cache.ocsp_jobs.running_count(), 1);
+        assert_eq!(cache.maintenance_delay(), Some(Duration::from_secs(1)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cache.renew_managed_certificates().await;
+        assert!(deferred.iter().all(|key| cache.renew_jobs.is_running(key)));
+        drain(72).await;
+        let mut second = HashSet::new();
+        while let Ok(key) = visits.try_recv() {
+            assert!(second.insert(key), "duplicate second sweep");
+        }
+        assert_eq!(second.len(), 72);
+        seen.extend(second);
+        assert_eq!(seen, keys);
+
+        cache.renew_managed_certificates().await;
+        assert!(cache.renew_jobs.running_count() > 0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            cache.stop_and_wait().await;
+            refresh.await;
+        })
+        .await
+        .expect("shutdown must drop blocked callbacks and release waiters");
+        assert_eq!(cache.renew_jobs.running_count(), 0);
+        assert_eq!(cache.ari_jobs.running_count(), 0);
+        assert_eq!(cache.ocsp_jobs.running_count(), 0);
+        assert!(
+            cache
+                .renewals
+                .lock()
+                .unwrap()
+                .values()
+                .all(|state| !state.running)
+        );
+    }
+
     #[tokio::test]
     async fn ari_deadline_admits_refresh_before_renewal_and_after_failure() {
         let cache = Cache::new_without_maintenance(Default::default()).unwrap();
@@ -1354,8 +1559,9 @@ mod tests {
             cache.cache_certificate(cert.clone());
             assert_eq!(cache.maintenance_delay(), Some(Duration::ZERO));
             let mut claim = cache.claim_renewal(&cert, false).expect("refresh is due");
+            claim.started = true;
             assert!(cache.claim_renewal(&cert, false).is_none());
-            let claimed = cache.claim_ari_refresh(&cert).unwrap();
+            let (claimed, _) = cache.claim_ari_refresh(&cert).unwrap();
             claim.finish(None, false);
             assert!(cache.claim_renewal(&claimed, false).is_none());
             assert!(cache.maintenance_delay().unwrap() > Duration::from_secs(5 * 3600));

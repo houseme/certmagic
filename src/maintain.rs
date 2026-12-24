@@ -20,7 +20,11 @@ use crate::cache::{
     Cache, CacheOptions, DEFAULT_OCSP_CHECK_INTERVAL, DEFAULT_RENEW_CHECK_INTERVAL,
 };
 use crate::config::{ConfigOptions, OcspConfig};
+use crate::events::MaintenanceEvent;
 use crate::storage::Storage;
+
+#[cfg(all(test, certmagic_maintenance_bench))]
+mod maintenance_bench;
 
 /// Configuration for the background renewal and OCSP maintenance task.
 ///
@@ -203,8 +207,8 @@ where
             Ok(generation) => {
                 Cache::observe_maintenance(weak_cache, generation).await;
             }
-            Err(error) => {
-                tracing::error!(error = %error, "unable to start certificate maintenance");
+            Err(_) => {
+                tracing::error!("unable to start certificate maintenance");
             }
         }
     })
@@ -382,11 +386,16 @@ fn enqueue_renewals(cache: &Cache, periodic: bool) {
                         ))
                     });
                 claim.finish(result.as_ref().err(), attempted || result.is_err());
+                if result.is_err() {
+                    cache.emit_maintenance(MaintenanceEvent::RenewalFailed);
+                } else if attempted && claim.retrying {
+                    cache.emit_maintenance(MaintenanceEvent::RenewalRecovered);
+                }
                 result
             })
         });
         if !matches!(submitted, Ok(true)) {
-            cache.defer_renewal(key);
+            cache.emit_maintenance(MaintenanceEvent::RenewalDeferred);
         }
     }
 }
@@ -439,12 +448,14 @@ fn enqueue_ocsp(cache: &Cache) -> Vec<String> {
                     )
                     .await;
                     let progressed = refreshed.is_ok() && fresh.ocsp_staple != cert.ocsp_staple;
+                    let mut recovered = false;
                     cache.update_metadata(cert.hash(), |cached| {
                         let revoked = fresh.ocsp.as_ref().is_some_and(|response| {
                             response.status == crate::ocsp::OcspCertStatus::Revoked
                         });
-                        if !revoked && cached.ocsp.as_ref().map(|response| &response.raw)
-                            != cert.ocsp.as_ref().map(|response| &response.raw)
+                        if !revoked
+                            && cached.ocsp.as_ref().map(|response| &response.raw)
+                                != cert.ocsp.as_ref().map(|response| &response.raw)
                         {
                             return;
                         }
@@ -452,6 +463,9 @@ fn enqueue_ocsp(cache: &Cache) -> Vec<String> {
                             cached.ocsp = fresh.ocsp.clone();
                             cached.ocsp_staple = fresh.ocsp_staple.clone();
                         }
+                        recovered = progressed
+                            && cached.ocsp_failures > 0
+                            && cached.current_ocsp_staple().is_some();
                         cached.ocsp_failures = if progressed {
                             0
                         } else {
@@ -462,11 +476,17 @@ fn enqueue_ocsp(cache: &Cache) -> Vec<String> {
                         cached.ocsp_retry_at =
                             Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(delay));
                     });
+                    if recovered {
+                        cache.emit_maintenance(MaintenanceEvent::OcspRecovered);
+                    }
                     if fresh.ocsp.as_ref().is_some_and(|response| {
                         response.status == crate::ocsp::OcspCertStatus::Revoked
                     }) {
-                        if let Err(error) = cfg.record_revocation(&ct, &fresh).await {
-                            tracing::warn!(%error, "revocation persistence failed; leaf remains quarantined");
+                        if cfg.record_revocation(&ct, &fresh).await.is_err() {
+                            cache.emit_maintenance(MaintenanceEvent::RevocationPersistenceFailed);
+                            tracing::warn!(
+                                "revocation persistence failed; leaf remains quarantined"
+                            );
                         }
                         let _ = crate::events::emit(
                             cfg.options.on_event.as_ref(),
@@ -494,7 +514,7 @@ fn enqueue_ocsp(cache: &Cache) -> Vec<String> {
                     }
                     refreshed
                 };
-                match tokio::time::timeout(Duration::from_secs(30), operation).await {
+                let result = match tokio::time::timeout(Duration::from_secs(30), operation).await {
                     Ok(result) => result,
                     Err(_) => {
                         cache.defer_ocsp(cert.hash(), Duration::from_secs(60));
@@ -502,12 +522,19 @@ fn enqueue_ocsp(cache: &Cache) -> Vec<String> {
                             "OCSP maintenance timed out".into(),
                         ))
                     }
+                };
+                if result.is_err() {
+                    cache.emit_maintenance(MaintenanceEvent::OcspRefreshFailed);
                 }
+                result
             })
         });
         match submitted {
             Ok(_) => jobs.push(job),
-            Err(_) => cache.defer_ocsp(&hash, Duration::from_secs(1)),
+            Err(_) => {
+                cache.defer_ocsp(&hash, Duration::from_secs(1));
+                cache.emit_maintenance(MaintenanceEvent::OcspDeferred);
+            }
         }
     }
     jobs

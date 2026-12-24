@@ -1150,8 +1150,11 @@ impl Config {
                         // `ManageAsync`: obtaining/renewing is
                         // non-interactive and therefore uses the retry
                         // budget, rather than the foreground one-shot path.
-                        if let Err(err) = do_with_retry(&ct2, |_| this.manage_one_subject(&ct2, &name2, false)).await {
-                            tracing::error!(domain = %name2, error = %err, "async management failed");
+                        if do_with_retry(&ct2, |_| this.manage_one_subject(&ct2, &name2, false))
+                            .await
+                            .is_err()
+                        {
+                            tracing::error!("async management failed");
                         }
                         Ok(())
                     })
@@ -1556,7 +1559,7 @@ impl Config {
         let mut last_err: Option<Error> = None;
         for issuer in &issuers {
             if let Err(err) = issuer.pre_check(ct, &subjects, interactive).await {
-                tracing::warn!(issuer = %issuer.issuer_key(), error = %err, "issuer pre-check failed");
+                tracing::warn!("issuer pre-check failed");
                 last_err = Some(err);
                 continue;
             }
@@ -1595,7 +1598,7 @@ impl Config {
                     });
                 }
                 Err(err) => {
-                    tracing::warn!(issuer = %issuer.issuer_key(), error = %err, "issuer failed");
+                    tracing::warn!("issuer failed");
                     last_err = Some(err);
                 }
             }
@@ -2341,9 +2344,11 @@ impl Config {
 
     async fn restore_ari(&self, cert: &mut Certificate) {
         if !self.options.disable_ari
-            && let Err(error) = crate::ari::restore(&self.ground_truth_storage(), cert).await
+            && crate::ari::restore(&self.ground_truth_storage(), cert)
+                .await
+                .is_err()
         {
-            tracing::debug!(%error, "ARI history unavailable");
+            tracing::debug!("ARI history unavailable");
         }
     }
 

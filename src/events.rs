@@ -10,7 +10,90 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::Cache;
 use crate::error::Result;
+
+/// Non-abortable maintenance outcomes from [`Cache::subscribe_maintenance_events`].
+///
+/// These fixed reason codes carry no identifiers, issuer metadata, URLs,
+/// credentials or error strings. They are separate from [`EventKind`] so
+/// existing lifecycle callbacks and exhaustive matches stay compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MaintenanceEvent {
+    /// Renewal could not start and will be reconsidered on a later sweep.
+    RenewalDeferred,
+    /// Renewal or its preflight checks failed.
+    RenewalFailed,
+    /// A previously failing renewal succeeded.
+    RenewalRecovered,
+    /// The ARI job could not be admitted.
+    AriDeferred,
+    /// The issuer failed to supply renewal information or timed out.
+    AriRefreshFailed,
+    /// The shared ARI record could not be persisted.
+    AriPersistenceFailed,
+    /// An ARI retry or shared window restored the renewal schedule.
+    AriRecovered,
+    /// The OCSP job could not be admitted.
+    OcspDeferred,
+    /// Staple refresh failed or timed out.
+    OcspRefreshFailed,
+    /// A fresh good staple replaced a previously stalled or failing one.
+    OcspRecovered,
+    /// Local quarantine succeeded but recording the revocation failed.
+    RevocationPersistenceFailed,
+}
+
+impl MaintenanceEvent {
+    /// Stable wire value and low-cardinality tracing field.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RenewalDeferred => "renewal_deferred",
+            Self::RenewalFailed => "renewal_failed",
+            Self::RenewalRecovered => "renewal_recovered",
+            Self::AriDeferred => "ari_deferred",
+            Self::AriRefreshFailed => "ari_refresh_failed",
+            Self::AriPersistenceFailed => "ari_persistence_failed",
+            Self::AriRecovered => "ari_recovered",
+            Self::OcspDeferred => "ocsp_deferred",
+            Self::OcspRefreshFailed => "ocsp_refresh_failed",
+            Self::OcspRecovered => "ocsp_recovered",
+            Self::RevocationPersistenceFailed => "revocation_persistence_failed",
+        }
+    }
+}
+
+impl Serialize for MaintenanceEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
+}
+
+impl Cache {
+    /// Subscribe to future maintenance outcomes on this cache.
+    ///
+    /// The first subscription creates a 128-event broadcast buffer. Slow
+    /// receivers get [`tokio::sync::broadcast::error::RecvError::Lagged`]
+    /// without delaying certificate work. The channel closes when the cache
+    /// is dropped. Each event is also traced at debug level on the
+    /// `certmagic::maintenance` target with its `code` field.
+    pub fn subscribe_maintenance_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<MaintenanceEvent> {
+        self.maintenance_events
+            .get_or_init(|| tokio::sync::broadcast::channel(128).0)
+            .subscribe()
+    }
+
+    pub(crate) fn emit_maintenance(&self, event: MaintenanceEvent) {
+        tracing::debug!(target: "certmagic::maintenance", code = event.code(), "certificate maintenance");
+        if let Some(tx) = self.maintenance_events.get() {
+            let _ = tx.send(event);
+        }
+    }
+}
 
 /// Canonical event-name strings, kept for log/observability parity with the
 /// typed [`EventKind`] variants above.
@@ -216,8 +299,8 @@ pub(crate) async fn emit(
     match on_event(EventContext { ct: ct.clone() }, event).await {
         Ok(()) => Ok(()),
         Err(err) if abortable => Err(err),
-        Err(err) => {
-            tracing::warn!(error = %err, "event callback error (non-abortable event)");
+        Err(_) => {
+            tracing::warn!("event callback error (non-abortable event)");
             Ok(())
         }
     }
@@ -226,6 +309,199 @@ pub(crate) async fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_events_are_lazy_bounded_and_cache_local() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let cache = Cache::new_without_maintenance(Default::default()).unwrap();
+        let other = Cache::new_without_maintenance(Default::default()).unwrap();
+        cache.emit_maintenance(MaintenanceEvent::RenewalFailed);
+        assert!(cache.maintenance_events.get().is_none());
+        let mut slow = cache.subscribe_maintenance_events();
+        let mut fast = cache.subscribe_maintenance_events();
+        let mut isolated = other.subscribe_maintenance_events();
+        for _ in 0..129 {
+            cache.emit_maintenance(MaintenanceEvent::RenewalDeferred);
+            assert_eq!(fast.try_recv(), Ok(MaintenanceEvent::RenewalDeferred));
+        }
+        assert_eq!(slow.try_recv(), Err(TryRecvError::Lagged(1)));
+        assert_eq!(isolated.try_recv(), Err(TryRecvError::Empty));
+        drop(cache);
+        assert_eq!(fast.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[cfg(feature = "file-storage")]
+    #[tokio::test]
+    async fn maintenance_events_and_tracing_redact_provider_failures_and_report_recovery() {
+        use crate::certificate::{Certificate, RenewalInfo};
+        use crate::issuer::{Csr, IssuedCertificate, Issuer};
+        use crate::{Config, ConfigOptions, Error, FileStorage};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tracing::{
+            Event, Metadata, Subscriber,
+            span::{Attributes, Id, Record},
+        };
+
+        const SECRET: &str = "https://provider.invalid/?api_key=dummy-token -----BEGIN PRIVATE KEY----- challenge body: test-only";
+
+        #[derive(Debug, Default)]
+        struct Provider(AtomicBool);
+
+        #[async_trait::async_trait]
+        impl Issuer for Provider {
+            fn issuer_key(&self) -> String {
+                SECRET.into()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            async fn issue(
+                &self,
+                _: &CancellationToken,
+                _: &Csr,
+                _: u32,
+            ) -> Result<IssuedCertificate> {
+                Err(Error::Internal(SECRET.into()))
+            }
+            async fn get_renewal_info(
+                &self,
+                _: &CancellationToken,
+                _: &Certificate,
+            ) -> Result<RenewalInfo> {
+                if !self.0.fetch_xor(true, Ordering::SeqCst) {
+                    return Err(Error::Internal(SECRET.into()));
+                }
+                let start = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+                Ok(RenewalInfo::from_suggested_window(
+                    start,
+                    start + time::Duration::days(1),
+                ))
+            }
+        }
+
+        struct Logs(Arc<Mutex<String>>);
+        impl Subscriber for Logs {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target().starts_with("certmagic")
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                use std::fmt::Write;
+                let mut logs = self.0.lock().unwrap();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        writeln!(logs, "{}={value:?}", field.name()).unwrap();
+                    },
+                );
+            }
+        }
+
+        let output = Arc::new(Mutex::new(String::new()));
+        // Parallel tests may register the same callsite on threads without
+        // a subscriber. Keep tracing's interest cache in multi-dispatch mode.
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(Logs(Arc::clone(&output)));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new_without_maintenance(Default::default()).unwrap();
+        let config = Config::new(
+            Arc::clone(&cache),
+            ConfigOptions {
+                storage: Some(FileStorage::new(dir.path())),
+                issuers: vec![Arc::new(Provider::default())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut events = cache.subscribe_maintenance_events();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["maintenance.example.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut cert =
+            crate::make_certificate(leaf.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap();
+        cert.managed = true;
+        cert.issuer_key = SECRET.into();
+        cache.cache_certificate(cert.clone());
+        let hash = cert.hash();
+        assert!(
+            cache
+                .ari_jobs
+                .submit(hash, || Box::pin(std::future::pending()))
+                .unwrap()
+        );
+        config.schedule_ari_refresh(&cert);
+        cache.ari_jobs.cancel(hash).await;
+        assert_eq!(events.try_recv(), Ok(MaintenanceEvent::AriDeferred));
+        for expected in [
+            MaintenanceEvent::AriRefreshFailed,
+            MaintenanceEvent::AriRecovered,
+            // The same transition must hold when an older window survives.
+            MaintenanceEvent::AriRefreshFailed,
+            MaintenanceEvent::AriRecovered,
+        ] {
+            cache.update_metadata(hash, |cached| {
+                if let Some(ari) = &mut cached.ari {
+                    ari.refresh_after = time::OffsetDateTime::UNIX_EPOCH;
+                }
+                if cached.ari_retry_at.is_some() {
+                    cached.ari_retry_at = Some(time::OffsetDateTime::UNIX_EPOCH);
+                }
+            });
+            config.schedule_ari_refresh(&cert);
+            cache.ari_jobs.wait(hash).await;
+            let event = events.try_recv().unwrap();
+            assert_eq!(event, expected);
+            assert_eq!(serde_json::to_value(event).unwrap(), expected.code());
+            assert!(events.is_empty());
+        }
+        let mut restored = cert.clone();
+        crate::ari::restore(&config.ground_truth_storage(), &mut restored)
+            .await
+            .unwrap();
+        assert!(restored.ari_retry_at.is_none());
+        assert_eq!(
+            restored.ari_refresh_after(),
+            cache.get_by_hash(hash).unwrap().ari_refresh_after()
+        );
+        // Exercise the generic job manager error path with arbitrary user text.
+        cache
+            .renew_jobs
+            .submit(SECRET, || {
+                Box::pin(async { Err(Error::Internal(SECRET.into())) })
+            })
+            .unwrap();
+        cache.renew_jobs.wait(SECRET).await;
+        cache.stop_and_wait().await;
+        let logs = output.lock().unwrap();
+        for code in [
+            "ari_deferred",
+            "ari_refresh_failed",
+            "ari_recovered",
+            "background job failed",
+        ] {
+            assert!(logs.contains(code), "missing log field {code}");
+        }
+        for text in [
+            "provider.invalid",
+            "dummy-token",
+            "PRIVATE KEY",
+            "challenge body",
+            "test-only",
+        ] {
+            assert!(!logs.contains(text), "unexpected sensitive log field");
+        }
+    }
 
     #[test]
     fn event_names_match_go() {

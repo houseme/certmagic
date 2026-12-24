@@ -227,6 +227,11 @@ impl JobManager {
         }
     }
 
+    /// A batching hint only. Concurrent submissions still compete in `submit`.
+    pub(crate) fn available_slots(&self) -> usize {
+        self.admission.available_permits()
+    }
+
     /// Queue work, returning false for an already queued or running named job.
     pub fn submit<F>(&self, name: &str, f: F) -> Result<bool>
     where
@@ -281,8 +286,8 @@ impl JobManager {
                 biased;
                 () = state.cancel.cancelled() => {}
                 result = work => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "background job failed");
+                    if result.is_err() {
+                        tracing::warn!("background job failed");
                     }
                 }
             }

@@ -62,6 +62,7 @@ aws-sdk-secretsmanager = { version = "1.134.0", optional = true, default-feature
 aws-smithy-http-client = { version = "1.6.2", optional = true, default-features = false, features = ["rt-tokio"] }
 
 [dev-dependencies]
+allocation-counter = "0.8.1"
 regex = "1.13.2"
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["test-util"] }
@@ -116,6 +117,7 @@ strip = "debuginfo"
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(certmagic_maintenance_bench)'] }
 missing_debug_implementations = "warn"
 
 [lints.clippy]
