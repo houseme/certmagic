@@ -34,11 +34,13 @@ procedure and drift criteria](benches/README.md#maintenance-sweep-and-concurrent
   timestamp unchanged. Cover FileStorage, Redis and fenced etcd writes.
   [Shared backend tests](tests/support/cleanup.rs) exercise stale reads,
   exact-key deletion, failure reporting and preservation of unrelated files.
-- [ ] **Confirm platform and feature compatibility.** Run the [CI matrix](.github/workflows/ci.yml)
+- [x] **Confirm platform and feature compatibility.** Run the [CI matrix](.github/workflows/ci.yml)
   on Linux, macOS and Windows. Require default, minimal provider and all-feature
   builds, all three Pebble challenges, isolated backend tests and a verified
   crate archive. Follow the [upgrade guide](README.md#upgrading-to-the-unreleased-lifecycle-integration)
-  when testing existing installations.
+  when testing existing installations. All 38 [CI checks](https://github.com/houseme/certmagic/actions/runs/51607115709)
+  and the [dependency audit](https://github.com/houseme/certmagic/actions/runs/51607115734)
+  passed on `449169d`.
 
 ## P1 · Maintenance under load
 
