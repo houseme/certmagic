@@ -337,6 +337,21 @@ impl Storage for LocalCache {
         self.inner.load_many(keys).await
     }
 
+    async fn delete_if_unchanged(
+        &self,
+        expected: &[crate::storage::KeyValue<'_>],
+        guard: &LockGuard,
+    ) -> Result<bool> {
+        self.validate_write_guard(guard)?;
+        let _prefix = self.prefixes.read().await;
+        let gates = self.group_gates(expected.iter().map(|(key, _)| *key))?;
+        let _keys = lock_group(&gates).await;
+        for gate in &gates {
+            self.forget(&gate.key, false);
+        }
+        self.inner.delete_if_unchanged(expected, guard).await
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         let key = self.canonical_key(key)?;
         let key = key.as_ref();

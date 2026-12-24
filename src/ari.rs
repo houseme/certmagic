@@ -124,7 +124,9 @@ pub(crate) async fn restore(storage: &Arc<dyn Storage>, cert: &mut Certificate) 
             let record = decode(&bytes)?;
             record.check(cert)?;
             cert.ari = record.runtime();
-            cert.ari_retry_at = Some(record.refresh_after);
+            // A restored window already carries its refresh deadline. Only
+            // records without a window need a separate retry marker.
+            cert.ari_retry_at = cert.ari.is_none().then_some(record.refresh_after);
             Ok(())
         }
         Err(Error::Storage(StorageError::NotFound(_))) => Ok(()),
@@ -202,7 +204,8 @@ pub async fn clean_storage(
         if ct.is_cancelled() {
             return Err(Error::Internal("context canceled".into()));
         }
-        let Ok(record) = decode(&storage.load(&candidate).await?) else {
+        let bytes = storage.load(&candidate).await?;
+        let Ok(record) = decode(&bytes) else {
             continue;
         };
         if candidate != key(&record.issuer, &record.leaf) {
@@ -219,8 +222,12 @@ pub async fn clean_storage(
                 &format!("ari_{}", crate::crypto::sha256_hex(candidate.as_bytes())),
             )
             .await?;
-            storage.delete_with_lock(&candidate, &guard).await?;
-            removed += 1;
+            if storage
+                .delete_if_unchanged(&[(&candidate, bytes)], &guard)
+                .await?
+            {
+                removed += 1;
+            }
         }
     }
     Ok(removed)

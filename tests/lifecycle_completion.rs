@@ -592,3 +592,47 @@ async fn subject_transformer_runs_once_per_public_lifecycle_operation() {
     );
     config.cache().stop_and_wait().await;
 }
+
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
+#[tokio::test]
+async fn concurrent_cleanup_preserves_replacements() {
+    let directory = tempfile::tempdir().unwrap();
+    cleanup::run(certmagic::FileStorage::new(directory.path())).await;
+}
+
+#[cfg(feature = "local-cache")]
+#[tokio::test]
+async fn cleanup_rechecks_cached_snapshot_against_authoritative_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend: Arc<dyn Storage> = certmagic::FileStorage::new(dir.path());
+    let cache: Arc<dyn Storage> = certmagic::localcache::LocalCache::new(backend.clone());
+    let domain = "shared.example.test";
+    let old = resource(&[domain], true, false);
+    certmagic::store_certificate(backend.as_ref(), "issuer", &old)
+        .await
+        .unwrap();
+    for key in backend.list("credential-snapshots", true).await.unwrap() {
+        cache.load(&key).await.unwrap();
+    }
+    let fresh = resource(&[domain], false, false);
+    certmagic::store_certificate(backend.as_ref(), "issuer", &fresh)
+        .await
+        .unwrap();
+    certmagic::storage::clean_storage(
+        &CancellationToken::new(),
+        &cache,
+        &certmagic::CleanStorageOptions {
+            expired_certs: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let loaded = certmagic::load_certificate(backend.as_ref(), "issuer", domain)
+        .await
+        .unwrap();
+    assert_eq!(loaded.certificate_pem, fresh.certificate_pem);
+    assert!(loaded.private_key_pem == fresh.private_key_pem);
+}

@@ -552,6 +552,61 @@ impl Storage for EtcdStorage {
         self.existence(keys, false).await
     }
 
+    async fn delete_if_unchanged(
+        &self,
+        expected: &[KeyValue<'_>],
+        guard: &LockGuard,
+    ) -> Result<bool> {
+        let lease = self.lease(guard)?;
+        if expected.len() > MAX_BATCH {
+            return Err(other("etcd conditional deletion exceeds 64 keys"));
+        }
+        let mut client = self.inner.client.clone();
+        let mut unchanged = Vec::with_capacity(expected.len());
+        let mut deletes = Vec::with_capacity(expected.len());
+        for (name, bytes) in expected {
+            let key = self.data_key(name)?;
+            // Stored values have a timestamp envelope. Pin the revision we
+            // actually decoded instead of rebuilding that envelope locally.
+            let read = rpc(
+                self.inner.options.operation_timeout,
+                "read cleanup candidate",
+                client.get(key.as_bytes(), None),
+            )
+            .await?;
+            let Some(kv) = read.kvs().first() else {
+                return Ok(false);
+            };
+            if decode(kv.value())?.1 != bytes.as_slice() {
+                return Ok(false);
+            }
+            unchanged.push(Compare::mod_revision(
+                key.as_bytes(),
+                CompareOp::Equal,
+                kv.mod_revision(),
+            ));
+            deletes.push(TxnOp::delete(key, None));
+        }
+        let mutation = Txn::new().when(unchanged).and_then(deletes);
+        let transaction = Txn::new()
+            .when(lease.compares()?)
+            .and_then(vec![TxnOp::txn(mutation)]);
+        let response = rpc(
+            self.inner.options.operation_timeout,
+            "conditional cleanup",
+            client.txn(transaction),
+        )
+        .await?;
+        if !response.succeeded() {
+            lease.lose();
+            return Err(stale(&lease.name));
+        }
+        match response.op_responses().into_iter().next() {
+            Some(etcd_client::TxnOpResponse::Txn(result)) => Ok(result.succeeded()),
+            _ => Err(other("unexpected etcd conditional cleanup response")),
+        }
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         let key = self.canonical_key(key)?;
         let mut client = self.inner.client.clone();

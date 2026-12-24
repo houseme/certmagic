@@ -43,6 +43,13 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 "#;
+const DELETE_IF_UNCHANGED: &str = r#"
+for i, key in ipairs(KEYS) do
+  if redis.call('HGET', key, 'value') ~= ARGV[i] then return 0 end
+end
+for _, key in ipairs(KEYS) do redis.call('DEL', key) end
+return 1
+"#;
 const EXISTS_EXACT: &str = r#"
 local values = {}
 for i, key in ipairs(KEYS) do values[i] = redis.call('HEXISTS', key, 'value') end
@@ -285,6 +292,23 @@ impl Storage for RedisStorage {
                 "move destination already exists".into(),
             ))),
         }
+    }
+
+    async fn delete_if_unchanged(
+        &self,
+        expected: &[super::KeyValue<'_>],
+        guard: &LockGuard,
+    ) -> Result<bool> {
+        guard.check_unfenced_write()?;
+        let mut command = ::redis::cmd("EVAL");
+        command.arg(DELETE_IF_UNCHANGED).arg(expected.len());
+        for (key, _) in expected {
+            command.arg(self.data_key(&self.canonical_key(key)?));
+        }
+        for (_, value) in expected {
+            command.arg(value.as_slice());
+        }
+        self.query(command, "conditional cleanup").await
     }
 
     async fn delete(&self, key: &str) -> Result<()> {

@@ -382,6 +382,23 @@ async fn three_node_storage_fencing_and_failure_recovery() {
     );
     raw.lease_revoke(old_lease).await.unwrap();
     let new_guard = peer.lock(&ct, "publish").await.unwrap();
+    let cleanup_candidate = [("ocsp/lease-test", b"old".to_vec())];
+    peer.store_tx_with_lock(&cleanup_candidate, &new_guard)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .delete_if_unchanged(&cleanup_candidate, &guard)
+            .await
+            .unwrap_err()
+            .has_no_retry()
+    );
+    assert_eq!(peer.load("ocsp/lease-test").await.unwrap(), b"old");
+    assert!(
+        peer.delete_if_unchanged(&cleanup_candidate, &new_guard)
+            .await
+            .unwrap()
+    );
     let peer_store = KeyValueCertStore::new(peer.clone());
     peer_store
         .save_with_lock("issuer", "example.test", &bundle(2), &new_guard)
@@ -1078,4 +1095,14 @@ mod remote_publication {
         );
         new_guard.release_and_wait().await.unwrap();
     }
+}
+
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
+#[tokio::test]
+#[ignore = "requires Docker; starts three isolated etcd instances"]
+async fn concurrent_cleanup_preserves_replacements() {
+    let cluster = Cluster::start().await;
+    cleanup::run(cluster.storage("cleanup").await).await;
 }

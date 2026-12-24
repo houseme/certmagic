@@ -550,6 +550,33 @@ impl Storage for FileStorage {
         .await
     }
 
+    async fn delete_if_unchanged(
+        &self,
+        expected: &[super::KeyValue<'_>],
+        guard: &LockGuard,
+    ) -> Result<bool> {
+        guard.check_unfenced_write()?;
+        let paths = expected
+            .iter()
+            .map(|(key, bytes)| Ok((self.checked_filename(key)?, bytes.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        self.write_owned(move || {
+            for (path, expected) in &paths {
+                match std::fs::read(path) {
+                    Ok(value) if value == *expected => {}
+                    Ok(_) => return Ok(false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for (path, _) in paths {
+                std::fs::remove_file(path)?;
+            }
+            Ok(true)
+        })
+        .await
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         let path = self.checked_filename(key)?;
         self.write_owned(move || {

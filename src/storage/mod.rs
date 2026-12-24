@@ -115,6 +115,23 @@ pub trait Storage: Locker {
         self.delete(key).await
     }
 
+    /// Remove exact terminal values only if every value still matches the
+    /// inspected bytes. Missing or changed entries return `Ok(false)`.
+    /// Cleanup uses this for up to three distinct keys. Serialize comparison
+    /// and removal against writers and honor the guard's fence. A separate
+    /// read followed by prefix deletion cannot provide this guarantee.
+    async fn delete_if_unchanged(
+        &self,
+        _expected: &[KeyValue<'_>],
+        guard: &LockGuard,
+    ) -> Result<bool> {
+        self.validate_write_guard(guard)?;
+        Err(
+            StorageError::Other("conditional cleanup is not supported by this storage".into())
+                .into(),
+        )
+    }
+
     /// Move one exact key under this acquisition. Fenced implementations must
     /// compare ownership, copy the value and remove the source atomically.
     async fn move_with_lock(
@@ -588,14 +605,17 @@ pub async fn clean_storage(
     if opts.expired_certs {
         crate::cert_store::snapshot::clean(storage.as_ref(), opts.expired_cert_grace_period)
             .await?;
-        delete_expired_certs(storage, opts.expired_cert_grace_period).await;
+        delete_expired_certs(storage, opts.expired_cert_grace_period, &guard).await?;
         crate::ari::clean_storage(ct, storage, opts.expired_cert_grace_period).await?;
-        clean_revocations(storage, opts.expired_cert_grace_period).await?;
+        clean_revocations(storage, opts.expired_cert_grace_period, &guard).await?;
     }
     if opts.ocsp_staples {
         delete_old_ocsp_staples(storage, &guard).await?;
     }
 
+    if ct.is_cancelled() {
+        return Err(Error::Internal("context canceled".into()));
+    }
     let record = serde_json::json!({
         "last_clean": OffsetDateTime::now_utc().unix_timestamp(),
         "instance_id": opts.instance_id,
@@ -606,7 +626,11 @@ pub async fn clean_storage(
     Ok(())
 }
 
-async fn clean_revocations(storage: &Arc<dyn Storage>, grace: Duration) -> Result<()> {
+async fn clean_revocations(
+    storage: &Arc<dyn Storage>,
+    grace: Duration,
+    guard: &LockGuard,
+) -> Result<()> {
     let Ok(grace) = time::Duration::try_from(grace) else {
         return Ok(());
     };
@@ -616,7 +640,8 @@ async fn clean_revocations(storage: &Arc<dyn Storage>, grace: Duration) -> Resul
         Err(error) => return Err(error),
     };
     for key in keys {
-        let record: serde_json::Value = match serde_json::from_slice(&storage.load(&key).await?) {
+        let bytes = storage.load(&key).await?;
+        let record: serde_json::Value = match serde_json::from_slice(&bytes) {
             Ok(record) => record,
             Err(_) => continue,
         };
@@ -633,45 +658,69 @@ async fn clean_revocations(storage: &Arc<dyn Storage>, grace: Duration) -> Resul
             .checked_add(grace)
             .is_some_and(|expiry| expiry < OffsetDateTime::now_utc())
         {
-            storage.delete(&key).await?;
+            storage.delete_if_unchanged(&[(&key, bytes)], guard).await?;
         }
     }
     Ok(())
 }
 
-async fn delete_expired_certs(storage: &Arc<dyn Storage>, grace_period: Duration) {
-    // Iterate over issuer dirs -> site dirs; each site dir holds .crt/.key/.json.
-    let Ok(issuer_prefixes) = storage.list(CERTS_PREFIX, false).await else {
-        return;
+async fn delete_expired_certs(
+    storage: &Arc<dyn Storage>,
+    grace: Duration,
+    guard: &LockGuard,
+) -> Result<()> {
+    let Ok(grace) = time::Duration::try_from(grace) else {
+        return Ok(());
     };
-    for issuer_prefix in issuer_prefixes {
-        let Ok(sites) = storage.list(&issuer_prefix, false).await else {
+    let files = match storage.list(CERTS_PREFIX, true).await {
+        Ok(files) => files,
+        Err(Error::Storage(StorageError::NotFound(_))) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for file in &files {
+        let Some(base) = file.strip_suffix(".crt") else {
             continue;
         };
-        for site in sites {
-            let Ok(files) = storage.list(&site, false).await else {
-                continue;
-            };
-            let Some(cert_file) = files.iter().find(|f| f.ends_with(".crt")) else {
-                continue;
-            };
-            let Ok(cert_pem) = storage.load(cert_file).await else {
-                continue;
-            };
-            let Some(expiry) = cert_expiry_from_pem(&cert_pem) else {
-                continue;
-            };
-            let age_expired = OffsetDateTime::now_utc() - expiry;
-            let expired_long_enough: Option<bool> = age_expired
-                .try_into()
-                .ok()
-                .map(|d: Duration| d >= grace_period);
-            if expired_long_enough.unwrap_or(false) {
-                tracing::info!(site = %site, "deleting expired certificate");
-                let _ = storage.delete(&site).await; // deletes the whole site dir
+        let mut parts = base.split('/');
+        let (Some(CERTS_PREFIX), Some(_), Some(site), Some(name), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if site != name {
+            continue;
+        }
+        let cert = match storage.load(file).await {
+            Ok(bytes) => bytes,
+            Err(Error::Storage(StorageError::NotFound(_))) => continue,
+            Err(error) => return Err(error),
+        };
+        if !cert_expiry_from_pem(&cert)
+            .and_then(|expiry| expiry.checked_add(grace))
+            .is_some_and(|expiry| expiry <= OffsetDateTime::now_utc())
+        {
+            continue;
+        }
+        // Legacy mirrors have lossy, sanitized paths. Never reconstruct
+        // a credential lock from them or recursively remove the site.
+        let key = format!("{base}.key");
+        let meta = format!("{base}.json");
+        let mut expected = Vec::with_capacity(3);
+        for path in [&key, &meta] {
+            match storage.load(path).await {
+                Ok(value) => expected.push((path.as_str(), value)),
+                Err(Error::Storage(StorageError::NotFound(_))) => {}
+                Err(error) => return Err(error),
             }
         }
+        expected.push((file.as_str(), cert));
+        storage.delete_if_unchanged(&expected, guard).await?;
     }
+    Ok(())
 }
 
 async fn delete_old_ocsp_staples(storage: &Arc<dyn Storage>, guard: &LockGuard) -> Result<()> {
@@ -698,7 +747,7 @@ async fn delete_old_ocsp_staples(storage: &Arc<dyn Storage>, guard: &LockGuard) 
         if crate::ocsp::next_update_from_response(&der)
             .is_none_or(|next| OffsetDateTime::now_utc() > next)
         {
-            storage.delete_with_lock(staple, guard).await?;
+            storage.delete_if_unchanged(&[(staple, der)], guard).await?;
         }
     }
     Ok(())
