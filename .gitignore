@@ -4,4 +4,6 @@
 .DS_Store
 /certmagic
 .zcode/
-/docs/
+/docs/*
+!/docs/index.html
+!/docs/asset/
